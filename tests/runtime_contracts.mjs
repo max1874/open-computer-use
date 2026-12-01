@@ -13,11 +13,23 @@ test('the native bridge has no activation, cursor delivery or screenshot escape 
   assert.match(source, /unsupported background operation/);
 });
 
-test('the built-in agent cannot reach the visual fallback', async () => {
+test('the built-in agent cannot reach the visual fallback or the simulator', async () => {
   for (const file of ['agent.py', 'model.py', 'actions.py', 'desktop.py', 'demo.py']) {
     const text = await readFile(new URL(`../open_computer_use/${file}`, import.meta.url), 'utf8');
     assert.doesNotMatch(text, /["']pointer["']/, file);
+    assert.doesNotMatch(text, /["']axe["']/, file);
   }
+});
+
+test('the simulator route runs only listed AXe commands on one resolved simulator', async () => {
+  const cli = await readFile(new URL('../open_computer_use/cli.py', import.meta.url), 'utf8');
+  const listed = cli.slice(cli.indexOf('SIMULATOR_COMMANDS = ('), cli.indexOf('def simulator('));
+  for (const outside of ['agent', 'remote', 'init', 'serve', 'shutdown', 'list-devices', 'device-port']) {
+    assert.doesNotMatch(listed, new RegExp(`"${outside}"`), outside);
+  }
+  assert.match(cli, /choices=SIMULATOR_COMMANDS/);
+  assert.equal(cli.match(/\["axe",/g).length, 1);
+  assert.match(cli, /"--udid", matches\[0\]\]/);
 });
 
 test('fallback input reaches only the shot window on top, then restores pointer and focus', async () => {

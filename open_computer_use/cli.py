@@ -7,7 +7,8 @@
 `act` executes one operation on it through the same native bridge, then prints
 the next observation. `screenshot`, `click`, `scroll`, `drag` and `type` are the
 visual fallback for windows that table cannot read; they run in a separate helper
-the built-in agent never uses. Every invocation starts its own bridge, and the bridge's
+the built-in agent never uses. `sim` drives an iOS Simulator through AXe, also
+outside the built-in agent. Every invocation starts its own bridge, and the bridge's
 observation tokens live only as long as that process, so `act` observes afresh
 and refuses unless the window's fingerprint is still the one the caller chose
 from: the decision and the execution stay on one observed state.
@@ -90,8 +91,7 @@ def act(options):
         try:
             action = resolve(page, options)
         except ValueError as error:
-            emit({"outcome": "refused", "delivery": "not_delivered", "detail": str(error)})
-            return 1
+            return refuse(str(error))
         code = 0
         try:
             if options.operation == "WAIT":
@@ -153,6 +153,39 @@ def pointer_input(options):
     return pointer(options.command, options.app, options.shot, *pixels, *flags, *values)
 
 
+# iOS Simulator input runs through AXe, which injects touches and keys into the
+# simulator itself: no Mac window, pointer or activation is involved. Device Hub's
+# accessibility mirror of the simulated screen opens menus but cannot press
+# their items (measured 2026-12-01), so `act` is not the route there.
+SIMULATOR_COMMANDS = ("describe-ui", "displays", "screenshot", "tap", "touch", "swipe", "drag", "draw", "gesture",
+                      "type", "key", "key-sequence", "key-combo", "button", "slider", "hinge", "rotate", "batch")
+
+
+def simulator(options):
+    """Forward one AXe command to the single booted simulator the caller named."""
+    if "--udid" in options.arguments:
+        return refuse("name the simulator once, before the command; do not pass --udid")
+    listed = subprocess.run(["xcrun", "simctl", "list", "devices", "booted", "-j"], capture_output=True, text=True)
+    if listed.returncode != 0:
+        return refuse(f"could not list simulators: {listed.stderr.strip()}")
+    booted = [d for group in json.loads(listed.stdout)["devices"].values() for d in group]
+    matches = [d["udid"] for d in booted if options.device in (d["name"], d["udid"])]
+    if len(matches) != 1:
+        names = sorted(d["name"] for d in booted)
+        return refuse(f"{len(matches)} booted simulators match {options.device!r}; booted: {names}. "
+                      "Pass the UDID when two share a name; boot one only if the task owns it.")
+    try:
+        return subprocess.run(["axe", "--output", "json", options.action, *options.arguments,
+                               "--udid", matches[0]]).returncode
+    except FileNotFoundError:
+        return refuse("AXe is not installed (brew install cameroncooke/axe/axe); ask the user before installing it")
+
+
+def refuse(detail):
+    emit({"outcome": "refused", "delivery": "not_delivered", "detail": detail})
+    return 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="open-computer-use", description=__doc__.split("\n")[0])
     parser.add_argument("--version", action="version", version=f"open-computer-use {__version__}")
@@ -193,6 +226,12 @@ def main(argv=None):
             keys = command.add_mutually_exclusive_group(required=True)
             keys.add_argument("--text", help="text to type; never a secret")
             keys.add_argument("--key", help="one chord, e.g. return, cmd+a, shift+tab")
+    sim = commands.add_parser("sim", help="iOS Simulator: one AXe command on a booted simulator, in the background",
+                              description=f"Commands: {', '.join(SIMULATOR_COMMANDS)}. Arguments after the "
+                                          "command go to AXe unchanged; see `axe help <command>`.")
+    sim.add_argument("device", help="booted simulator name or UDID")
+    sim.add_argument("action", choices=SIMULATOR_COMMANDS, metavar="command")
+    sim.add_argument("arguments", nargs=argparse.REMAINDER)
     commands.add_parser("inspect", help="the local inspector for the built-in agent", add_help=False)
     options, rest = parser.parse_known_args(argv)
     if rest and options.command != "inspect":
@@ -209,6 +248,8 @@ def main(argv=None):
             return screenshot(options)
         if options.command in POINTER_INPUT:
             return pointer_input(options)
+        if options.command == "sim":
+            return simulator(options)
         if options.command == "observe":
             with closing(Desktop(options.app)) as desktop:
                 show(desktop.observe(), text=options.text)

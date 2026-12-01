@@ -1,7 +1,7 @@
 # open-computer-use ⌘
 
 **Agents use your Mac's apps in the background, while you keep using yours.**
-No screenshots, no pointer, no app brought to the front. For the windows the accessibility tree cannot read, a separate [visual fallback](#visual-fallback) does take them, briefly, and says so.
+No screenshots, no pointer, no app brought to the front. Apps inside an [iOS Simulator](#ios-simulator) are driven through the simulator itself, also in the background. For the windows the accessibility tree cannot read, a separate [visual fallback](#visual-fallback) does take them, briefly, and says so.
 
 <img src="docs/demo.gif" width="800" alt="An agent reads System Settings as an indexed control table while an editor stays in front, then presses Light: delivered, took_focus false">
 
@@ -162,6 +162,19 @@ This is not background work. Input moves the real pointer and brings the app for
 
 The fallback is its own helper (`pointer.swift`), not part of the bridge, and the built-in agent never calls it.
 
+## iOS Simulator
+
+The app inside a simulator is iOS, not a Mac app. Device Hub mirrors part of its screen into the Mac accessibility tree, enough to read it and press Device Hub's own controls (device list, posture buttons), but not enough to drive it: pressing an iOS menu button opens the menu, and its items then ignore `AXPress`, as do mouse events posted to Device Hub. `sim` hands the simulator to [AXe](https://github.com/cameroncooke/AXe) instead, which injects touches and keys into the simulator itself. No Mac window, pointer or activation is involved, so this stays background work.
+
+```console
+$ open-computer-use sim Ferry tap --label "Attach file"
+{"command":"tap","data":{"result":{"outcome":"completed"}, ...},"didError":false, ...}
+$ open-computer-use sim Ferry screenshot --output screen.png
+$ open-computer-use sim "iPhone Duo" hinge set closed
+```
+
+The first argument is a booted simulator's name or UDID; a name two booted simulators share is refused. The rest is one AXe command, passed through unchanged: `describe-ui`, `displays`, `screenshot`, `tap`, `touch`, `swipe`, `drag`, `draw`, `gesture`, `type`, `key`, `key-sequence`, `key-combo`, `button`, `slider`, `hinge`, `rotate` or `batch` (see `axe help <command>`). Coordinates are points; `displays` gives the screen size. Out-of-process screens such as the photo picker are not in `describe-ui`, so they take coordinates from a screenshot. AXe's other commands (its own AI agent, remote serving, physical devices, shutdown) are not reachable here. Output is AXe's JSON; exit `1` is a failure or a refusal, and `"didError": false` means the input was sent, not that the task is done: read the screen back. AXe is a separate install (`brew install cameroncooke/axe/axe`, GPL-3.0) that open-computer-use calls as a program.
+
 ## Guarantees
 
 Every action result and bridge exception carries a `disposition`. A reply that lacks or contradicts it is a protocol failure: the bridge is reset, the in-flight mutation stays uncertain and nothing is replayed. An `AXBRIDGE_BIN` override must speak the current protocol.
@@ -204,7 +217,7 @@ See [remaining boundaries](todo.md).
 | `model.py` | Decision backends and field-value helper |
 | `agent.py` | Prediction, risk approval, once-only execution and history |
 | `pointer.swift` | The visual fallback: window capture and guarded pointer and keyboard input that restore pointer and focus |
-| `cli.py` | `observe` / `act` for an agent acting as the decision model, plus the visual-fallback commands |
+| `cli.py` | `observe` / `act` for an agent acting as the decision model, plus the visual-fallback commands and `sim` |
 | `demo.py` | Local inspector |
 
 The [design notes](docs/design.md) explain each boundary; [comparable projects](docs/comparison.md) covers how it differs from similar tools. Inspired by [browser-use/jev-ultrafast](https://github.com/browser-use/jev-ultrafast). MIT licensed; see [LICENSE](LICENSE).
