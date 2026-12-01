@@ -10,7 +10,15 @@ native observation → indexed operation/target choices → one guarded executio
 
 ## Delivery boundary
 
-The native bridge has no app-activation, mouse-event or screenshot entry point. Retired operations are rejected before dispatch. `CLICK` can only use the captured element's native row-selection capability. A missing capability is a refusal, never permission to use HID. Dragging and inaccessible canvases are outside scope.
+The native bridge has no app-activation, mouse-event or screenshot entry point. Retired operations are rejected before dispatch. `CLICK` can only use the captured element's native row-selection capability. A missing capability is a refusal, never permission to use HID. Dragging is outside scope.
+
+## Visual fallback
+
+A window with no accessibility tree (Steam's Chromium/CEF client answers with an error and no windows) cannot be a background task. Rather than stop the user's work there, `screenshot`, `click`, `scroll`, `drag` and `type` run a separate helper, `pointer.swift`, which the built-in agent never imports. The bridge's source guards stay as they are.
+
+`screenshot` captures one window of the app through `screencapture -l`, which needs Screen Recording and takes no focus. Chromium stops painting a covered window, so a uniform capture is reported as `blank`; `--front` activates the app for the capture and restores the previous frontmost app. Helper processes inside the app's bundle count as the app, because Chromium apps draw their windows from them.
+
+Every input command takes the `shot` token (window id and geometry at capture time) and pixel coordinates in that image, and goes through one `deliver` path. A window that moved, resized or closed is stale. Input is sent only when the window is the topmost one under the (first) point, activating the app if needed; a point still covered afterwards is refused as `not_delivered`. Keystrokes additionally require the app to be frontmost with that window as its front-most ordinary window, because HID keys go to the key window; otherwise they are refused. A key chord is parsed before anything is sent. After the HID-level events, `deliver` warps the pointer back and reactivates the previously frontmost app, reporting each restoration and whether the frontmost app changed (`took_focus`). Delivery is `delivered_unverified`; the caller reads the result from a new capture. None of it counts as background evidence.
 
 System Settings changes the whole Mac, not one app. `Desktop.act` lets only navigation (`CLICK`, scrolling, Escape, `WAIT`) through there unless the caller passes `machine_wide=True` (CLI `--machine-wide`); everything else is refused before dispatch as `not_delivered`. The flag records that the user approved that change; it is not a capability check.
 

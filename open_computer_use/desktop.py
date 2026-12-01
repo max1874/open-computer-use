@@ -55,14 +55,14 @@ class Executed(UnknownOutcome):
     disposition = disposition("delivered_unverified")
 
 
-def binary():
-    """Build the bridge if needed and return its path."""
-    override = os.environ.get("AXBRIDGE_BIN")
+def binary(name="axbridge"):
+    """Build the native helpers if needed and return the path of one of them."""
+    override = os.environ.get(f"{name.upper()}_BIN")
     if override:
         return override
-    result = subprocess.run([str(BUILD)], capture_output=True, text=True)
+    result = subprocess.run([str(BUILD), name], capture_output=True, text=True)
     if result.returncode != 0:
-        raise RuntimeError(f"could not build the accessibility bridge:\n{result.stderr.strip()}")
+        raise RuntimeError(f"could not build the native helpers:\n{result.stderr.strip()}")
     return result.stdout.strip()
 
 

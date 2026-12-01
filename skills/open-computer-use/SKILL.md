@@ -1,6 +1,6 @@
 ---
 name: open-computer-use
-description: "Operate native macOS apps in the background through the accessibility tree, without moving the user's pointer or taking focus: read an app's controls, press buttons, fill fields, pick menu items and options, then read the result back. Use for desktop apps, System Settings, dialogs and Xcode's Device Hub — anything a shell command or browser-harness cannot reach."
+description: "Operate native macOS apps in the background through the accessibility tree, without moving the user's pointer or taking focus: read an app's controls, press buttons, fill fields, pick menu items and options, then read the result back; for windows with no accessibility tree (Steam and other Chromium/CEF surfaces), a screenshot-and-click fallback that briefly takes the pointer and focus. Use for desktop apps, System Settings, dialogs and Xcode's Device Hub — anything a shell command or browser-harness cannot reach."
 ---
 
 # open-computer-use
@@ -17,8 +17,9 @@ another app the whole time.
 - Anything a shell command does directly (open a file, quit an app, read a
   plist, `defaults`, `xcrun simctl`): do that instead.
 - Surfaces with no accessible controls (canvases, games, some custom views).
-  The table is empty or lacks the control: say so and stop. There is no pointer
-  or screenshot fallback, by design.
+  The table is empty or lacks the control: if the window itself is Chromium/CEF
+  (Steam, an `observe` error such as -25200), use the visual fallback below;
+  otherwise say so and stop.
 
 ## Start with
 
@@ -90,6 +91,28 @@ an element listed with `"identity_proven": false` cannot be acted on.
   Never send it again blind; read the table and decide from what is there.
 - `focus_violation` (exit code 3) preserves the delivery outcome but requires stopping; do not retry it. `took_focus: true` means the app came forward. That breaks the background
   promise: stop and tell the user.
+
+## Visual fallback
+
+Only after `observe` has failed on that window. It is not background work: it
+takes the user's pointer and front window for a moment, then puts both back.
+
+```bash
+open-computer-use screenshot Steam                 # add --front if it reports "blank": true
+open-computer-use click Steam <shot> <x> <y>       # --right, --double
+open-computer-use scroll Steam <shot> <x> <y> 3    # positive scrolls down
+open-computer-use drag Steam <shot> <x1> <y1> <x2> <y2>
+open-computer-use type Steam <shot> --text 'hello' # or --key return, cmd+a, shift+tab
+```
+
+Coordinates are pixels of the image named by `image`, and `<shot>` is the token
+from the same screenshot. Click into a field before typing into it. After each
+input take a new screenshot and read the result (input is only
+`delivered_unverified`). `stale` means the window moved: shoot again. `refused`
+means nothing was sent. Never `type` a secret. If the frontmost app is a game, a
+call, a recording or anything full-screen, send no input and do not use
+`--front`: wait for the user's go, because the app would jump over what they are
+doing.
 
 ## Ask before
 

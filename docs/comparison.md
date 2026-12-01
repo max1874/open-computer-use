@@ -14,13 +14,17 @@ Read against source, not only README. Update an entry when its project or ours c
 
 | | agent-desktop | open-computer-use |
 | --- | --- | --- |
-| Focus | Headless is the default; `--headed`, `focus-window` and app activation (`activateWithOptions`) exist as escape hatches | The bridge has no activation, pointer or screenshot path; an unsupported surface stops |
+| Focus | Headless is the default; `--headed` enables `screenshot` plus coordinate `mouse-click`, `hover` and `drag`, and `focus-window` and app activation exist as escape hatches | The bridge has no activation, pointer or screenshot path. Since 2026-12-01 a separate helper (`screenshot` / `click`) covers windows with no accessibility tree; it restores pointer and frontmost app and reports `took_focus` |
 | Acceptance | Same method in `tests/real-apps`; no measured score published | Same method in `evals/`; one single-run reading of 11 / 16 tasks with zero activations (2026-11-03, `max/evals` branch, before later changes) |
 | Action space | Wide, one command per capability | `observe` / `act`; a new operation is measured against tasks that do not need it |
 | Model | None; `jev-desktop` lives in the repository as a skill | Optional built-in Agent with an OpenAI-compatible or Jev backend |
 | Whole-Mac changes | No gate found | System Settings runs navigation only unless the caller passes `--machine-wide` |
 
 What to watch: the method is shared, so the comparison that matters is a measured one. If agent-desktop publishes task results with zero activations, our remaining distinctions are the System Settings gate, the built-in Agent and the smaller action space. Background double-click, triple-click, hover and drag need `--headed` in agent-desktop and are absent here; neither project does them without activation.
+
+### Real-app sample, 2026-12-01
+
+One task each, not a benchmark. In Dou (a native SwiftUI app), opening a sidebar panel: our `PRESS` delivered in the background and the panel read back, with no activation of Dou; agent-desktop 1.3.1's headless `click` refused the same button as `not actionable: live offscreen state is true` and asked for a physical route. Why it judged a visible button offscreen was not investigated. In Steam's CEF client both read nothing (ours `-25200`, agent-desktop `list-windows` empty); only a screenshot-and-click route works there, which agent-desktop had behind `--headed` and we added as the visual fallback.
 
 ### Background mouse probe, 2026-11-10
 

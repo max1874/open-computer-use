@@ -1,7 +1,7 @@
 #!/bin/sh
 # install.sh — put open-computer-use on this Mac for coding agents. Idempotent.
 #
-#   1. the accessibility bridge, compiled from this checkout
+#   1. the native helpers (accessibility bridge, visual fallback), compiled from this checkout
 #   2. `open-computer-use` on PATH, as an editable uv tool that follows this checkout
 #   3. the skill, into every agent skill directory that exists
 #
