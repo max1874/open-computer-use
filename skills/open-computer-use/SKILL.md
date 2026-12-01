@@ -1,6 +1,6 @@
 ---
 name: open-computer-use
-description: "Operate native macOS apps in the background through the accessibility tree, without moving the user's pointer or taking focus: read an app's controls, press buttons, fill fields, pick menu items and options, then read the result back; for windows with no accessibility tree (Steam and other Chromium/CEF surfaces), a screenshot-and-click fallback that briefly takes the pointer and focus. Use for desktop apps, System Settings, dialogs and Xcode's Device Hub — anything a shell command or browser-harness cannot reach."
+description: "Operate native macOS apps in the background through the accessibility tree, without moving the user's pointer or taking focus: read an app's controls, press buttons, fill fields, pick menu items and options, then read the result back; apps inside an iOS Simulator through AXe, also in the background; for windows with no accessibility tree (Steam and other Chromium/CEF surfaces), a screenshot-and-click fallback that briefly takes the pointer and focus. Use for desktop apps, System Settings, dialogs and Xcode's Device Hub — anything a shell command or browser-harness cannot reach."
 ---
 
 # open-computer-use
@@ -16,6 +16,8 @@ another app the whole time.
 - Web pages: browser-harness.
 - Anything a shell command does directly (open a file, quit an app, read a
   plist, `defaults`, `xcrun simctl`): do that instead.
+- The app inside an iOS Simulator: use `sim` below, not `act` on Device Hub.
+  Device Hub's own controls (device list, posture buttons) stay `act` targets.
 - Surfaces with no accessible controls (canvases, games, some custom views).
   The table is empty or lacks the control: if the window itself is Chromium/CEF
   (Steam, an `observe` error such as -25200), use the visual fallback below;
@@ -91,6 +93,26 @@ an element listed with `"identity_proven": false` cannot be acted on.
   Never send it again blind; read the table and decide from what is there.
 - `focus_violation` (exit code 3) preserves the delivery outcome but requires stopping; do not retry it. `took_focus: true` means the app came forward. That breaks the background
   promise: stop and tell the user.
+
+## iOS Simulator
+
+Background work too: input goes into the simulator, not through the Mac.
+
+```bash
+open-computer-use sim <device> describe-ui --minimal-keys   # labels, ids, frames in points
+open-computer-use sim <device> tap --label 'Attach file'    # or --id, or -x 120 -y 400
+open-computer-use sim <device> type 'hello'
+open-computer-use sim <device> screenshot --output shot.png
+open-computer-use sim <device> hinge set closed             # iPhone Duo: closed, 130, open
+```
+
+`<device>` is a booted simulator's name or UDID; everything after the command
+goes to AXe (`axe help <command>`; also `swipe`, `gesture`, `key-combo`,
+`button`, `displays`, `batch`). Coordinates are points (`displays` gives the
+size). System sheets such as the photo picker are missing from `describe-ui`:
+tap them by coordinates read off a screenshot. `"didError": false` means sent;
+take a screenshot or `describe-ui` to read the result. Boot or shut down only a
+simulator this task owns. If AXe is missing, ask the user before installing it.
 
 ## Visual fallback
 
