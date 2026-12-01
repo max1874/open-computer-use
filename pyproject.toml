@@ -22,7 +22,7 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["open_computer_use"]
-artifacts = ["open_computer_use/bin/axbridge"]
+artifacts = ["open_computer_use/bin/axbridge", "open_computer_use/bin/pointer"]
 
 [dependency-groups]
 dev = ["ruff>=0.14,<1", "open-computer-use[agent]"]

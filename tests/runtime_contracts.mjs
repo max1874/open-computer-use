@@ -13,6 +13,21 @@ test('the native bridge has no activation, cursor delivery or screenshot escape 
   assert.match(source, /unsupported background operation/);
 });
 
+test('the built-in agent cannot reach the visual fallback', async () => {
+  for (const file of ['agent.py', 'model.py', 'actions.py', 'desktop.py', 'demo.py']) {
+    const text = await readFile(new URL(`../open_computer_use/${file}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(text, /["']pointer["']/, file);
+  }
+});
+
+test('a fallback click is sent only to the window on top, then restores pointer and focus', async () => {
+  const pointer = await readFile(new URL('../open_computer_use/pointer.swift', import.meta.url), 'utf8');
+  const click = pointer.slice(pointer.indexOf('func click('), pointer.indexOf('func backingScale('));
+  assert.ok(click.indexOf('token(window) == shot') < click.indexOf('cghidEventTap'));
+  assert.ok(click.indexOf('if !bringForward(') < click.indexOf('cghidEventTap'));
+  assert.ok(click.indexOf('cghidEventTap') < click.lastIndexOf('restore(previous, app: app, pointer: pointer)'));
+});
+
 test('native row clicks cannot fall through to a physical pointer route', () => {
   const click = source.slice(source.indexOf('    case "CLICK":'), source.indexOf('    case "KEY_CHORD"'));
   assert.match(click, /guard let target = backgroundClickTarget/);

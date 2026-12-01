@@ -5,7 +5,8 @@
 
 `observe` prints the same element table the built-in decision model is shown.
 `act` executes one operation on it through the same native bridge, then prints
-the next observation. Every invocation starts its own bridge, and the bridge's
+the next observation. `screenshot` and `click` are the visual fallback for windows
+that table cannot read; they run in a separate helper the built-in agent never uses. Every invocation starts its own bridge, and the bridge's
 observation tokens live only as long as that process, so `act` observes afresh
 and refuses unless the window's fingerprint is still the one the caller chose
 from: the decision and the execution stay on one observed state.
@@ -13,13 +14,15 @@ from: the decision and the execution stay on one observed state.
 
 import argparse
 import json
+import subprocess
 import sys
+import tempfile
 import time
 from contextlib import closing
 
 from . import __version__
 from .actions import EDITING_KEYS, action_space
-from .desktop import Bridge, BridgeError, Desktop, Executed, StaleWindow, UnknownOutcome
+from .desktop import Bridge, BridgeError, Desktop, Executed, StaleWindow, UnknownOutcome, binary
 
 TEXT_OPERATIONS = {"TYPE_TEXT", "PASTE_TEXT"}
 
@@ -120,6 +123,17 @@ def act(options):
         return code
 
 
+def pointer(*arguments):
+    """The visual fallback answers in JSON on stdout and exits 0 delivered, 1 refused."""
+    return subprocess.run([binary("pointer"), *arguments]).returncode
+
+
+def screenshot(options):
+    path = options.output or f"{tempfile.gettempdir()}/open-computer-use-{time.time_ns()}.png"
+    return pointer("shot", options.app, path, *([str(options.window)] if options.window else []),
+                   *(["--front"] if options.front else []))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="open-computer-use", description=__doc__.split("\n")[0])
     parser.add_argument("--version", action="version", version=f"open-computer-use {__version__}")
@@ -140,6 +154,18 @@ def main(argv=None):
     run.add_argument("--length", type=int, help="SELECT_TEXT UTF-16 length")
     run.add_argument("--machine-wide", action="store_true",
                      help="allow a change to the whole Mac (System Settings); only after the user said yes")
+    shot = commands.add_parser("screenshot", help="visual fallback: capture one window of an app observe cannot read")
+    shot.add_argument("app")
+    shot.add_argument("--window", type=int, help="window id from a previous screenshot's windows list")
+    shot.add_argument("--front", action="store_true",
+                      help="bring the app forward for the capture, then back; for a window that drew nothing")
+    shot.add_argument("-o", "--output", help="PNG path (default: a new file in the temp directory)")
+    click = commands.add_parser("click", help="visual fallback: click a pixel of a screenshot; takes the pointer "
+                                              "and brings the app forward, then puts both back")
+    click.add_argument("app")
+    click.add_argument("shot", help="the shot token printed by the screenshot the point was chosen on")
+    click.add_argument("x", type=float, help="pixel column in that image")
+    click.add_argument("y", type=float, help="pixel row in that image")
     commands.add_parser("inspect", help="the local inspector for the built-in agent", add_help=False)
     options, rest = parser.parse_known_args(argv)
     if rest and options.command != "inspect":
@@ -152,6 +178,10 @@ def main(argv=None):
             with closing(Bridge()) as bridge:
                 emit(bridge.call(options.command))
             return 0
+        if options.command == "screenshot":
+            return screenshot(options)
+        if options.command == "click":
+            return pointer("click", options.app, options.shot, str(options.x), str(options.y))
         if options.command == "observe":
             with closing(Desktop(options.app)) as desktop:
                 show(desktop.observe(), text=options.text)

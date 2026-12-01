@@ -1,7 +1,7 @@
 # open-computer-use ⌘
 
 **Agents use your Mac's apps in the background, while you keep using yours.**
-No screenshots, no pointer, no app brought to the front.
+No screenshots, no pointer, no app brought to the front. For the windows the accessibility tree cannot read, a separate [visual fallback](#visual-fallback) does take them, briefly, and says so.
 
 <img src="docs/demo.gif" width="800" alt="An agent reads System Settings as an indexed control table while an editor stays in front, then presses Light: delivered, took_focus false">
 
@@ -33,7 +33,7 @@ Most computer-use agents look at the screen and move the mouse, so the Mac is th
 
 `axbridge` (Swift) does both ends: it reads the tree and executes the guarded operation.
 
-Requires macOS, Python 3.11+, [uv](https://docs.astral.sh/uv/), the Swift toolchain (Xcode Command Line Tools), and Accessibility permission for the app that launches the bridge (your terminal, or the agent's host app). Screen Recording is not used.
+Requires macOS, Python 3.11+, [uv](https://docs.astral.sh/uv/), the Swift toolchain (Xcode Command Line Tools), and Accessibility permission for the app that launches the bridge (your terminal, or the agent's host app). Screen Recording is used only by the visual fallback's `screenshot`.
 
 ## Drive it from a coding agent
 
@@ -137,7 +137,22 @@ Operations rated `risk >= 0.5` are held. Inspect the decision before calling `ag
 
 **System Settings changes the whole Mac, not one app**, so only navigation (`CLICK`, scrolling, `PRESS_ESCAPE`, `WAIT`) runs there by default. Anything else is refused before dispatch as `not_delivered` until the caller passes `--machine-wide` (`machine_wide=True` in Python), which states that the user agreed to that change.
 
-File names identified by `AXFilename` offer selection only, never editing or renaming; other editable table cells keep their editing operations. There is one native executor: activation flags, host-specific execution, mouse input, dragging, screenshots and visual fallback have all been removed. A canvas without usable accessibility controls is out of scope, and cannot be made a background task by taking the screen.
+File names identified by `AXFilename` offer selection only, never editing or renaming; other editable table cells keep their editing operations. The background executor has no activation flags, host-specific execution, mouse input, dragging or screenshots. A window it cannot read stops there; taking the screen does not make it a background task, which is why the visual fallback is a separate route the caller chooses.
+
+## Visual fallback
+
+Some windows publish no accessibility tree: Chromium/CEF surfaces such as Steam's client answer `observe` with an error or an empty table. After `observe` has shown that, a caller can switch to pixels:
+
+```console
+$ open-computer-use screenshot Steam --front
+{"app": "Steam", "image": "/tmp/open-computer-use-….png", "scale": 2, "shot": "SHOT", "took_focus": true, "restored": {"frontmost": true}, "window": {...}, "windows": [...]}
+$ open-computer-use click Steam SHOT X Y
+{"outcome": "delivered", "delivery": "delivered_unverified", "took_focus": true, "point": [...], "restored": {"frontmost": true, "pointer": true}, ...}
+```
+
+This is not background work. `click` moves the real pointer and brings the app forward, then puts the pointer and the previously frontmost app back. `screenshot` alone takes nothing, but Chromium stops painting a covered window, so a capture that drew nothing reports `"blank": true`; `--front` brings the app forward for the capture and back. The `shot` token binds a click to the window geometry the caller looked at: a moved, resized or closed window is stale, and a point that another window still covers after activation is refused, with nothing sent. Coordinates are pixels of that image. A click can only claim `delivered_unverified`; read the result with a new screenshot. Exit codes: `0` captured or delivered, `1` refused.
+
+The fallback is its own helper (`pointer.swift`), not part of the bridge, and the built-in agent never calls it.
 
 ## Guarantees
 
@@ -180,7 +195,8 @@ See [remaining boundaries](todo.md).
 | `actions.py` | Observed action table and answer schema |
 | `model.py` | Decision backends and field-value helper |
 | `agent.py` | Prediction, risk approval, once-only execution and history |
-| `cli.py` | `observe` / `act` for an agent acting as the decision model |
+| `pointer.swift` | The visual fallback: window capture and a guarded click that restores pointer and focus |
+| `cli.py` | `observe` / `act` for an agent acting as the decision model, plus `screenshot` / `click` |
 | `demo.py` | Local inspector |
 
 The [design notes](docs/design.md) explain each boundary; [comparable projects](docs/comparison.md) covers how it differs from similar tools. Inspired by [browser-use/jev-ultrafast](https://github.com/browser-use/jev-ultrafast). MIT licensed; see [LICENSE](LICENSE).
