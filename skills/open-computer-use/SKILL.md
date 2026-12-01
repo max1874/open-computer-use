@@ -98,15 +98,21 @@ Only after `observe` has failed on that window. It is not background work: it
 takes the user's pointer and front window for a moment, then puts both back.
 
 ```bash
-open-computer-use screenshot Steam            # add --front if it reports "blank": true
-open-computer-use click Steam <shot> <x> <y>  # pixels of that image, shot token from it
+open-computer-use screenshot Steam                 # add --front if it reports "blank": true
+open-computer-use click Steam <shot> <x> <y>       # --right, --double
+open-computer-use scroll Steam <shot> <x> <y> 3    # positive scrolls down
+open-computer-use drag Steam <shot> <x1> <y1> <x2> <y2>
+open-computer-use type Steam <shot> --text 'hello' # or --key return, cmd+a, shift+tab
 ```
 
-Read the image, choose the point, click, then take a new screenshot to read the
-result (a click is only `delivered_unverified`). `stale` means the window moved:
-shoot again. `refused` means nothing was sent. If the frontmost app is a game, a
-call, a recording or anything full-screen, do not click or use `--front`: wait
-for the user's go, because the app would jump over what they are doing.
+Coordinates are pixels of the image named by `image`, and `<shot>` is the token
+from the same screenshot. Click into a field before typing into it. After each
+input take a new screenshot and read the result (input is only
+`delivered_unverified`). `stale` means the window moved: shoot again. `refused`
+means nothing was sent. Never `type` a secret. If the frontmost app is a game, a
+call, a recording or anything full-screen, send no input and do not use
+`--front`: wait for the user's go, because the app would jump over what they are
+doing.
 
 ## Ask before
 

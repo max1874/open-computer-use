@@ -5,8 +5,9 @@
 
 `observe` prints the same element table the built-in decision model is shown.
 `act` executes one operation on it through the same native bridge, then prints
-the next observation. `screenshot` and `click` are the visual fallback for windows
-that table cannot read; they run in a separate helper the built-in agent never uses. Every invocation starts its own bridge, and the bridge's
+the next observation. `screenshot`, `click`, `scroll`, `drag` and `type` are the
+visual fallback for windows that table cannot read; they run in a separate helper
+the built-in agent never uses. Every invocation starts its own bridge, and the bridge's
 observation tokens live only as long as that process, so `act` observes afresh
 and refuses unless the window's fingerprint is still the one the caller chose
 from: the decision and the execution stay on one observed state.
@@ -123,6 +124,16 @@ def act(options):
         return code
 
 
+# Visual-fallback input commands and their pixel arguments, in the helper's order.
+POINTER_INPUT = {"click": ("x", "y"), "scroll": ("x", "y", "lines"), "drag": ("x1", "y1", "x2", "y2"), "type": ()}
+POINTER_HELP = {
+    "click": "click a pixel of a screenshot",
+    "scroll": "scroll at a pixel of a screenshot; positive lines scroll down",
+    "drag": "drag from one pixel of a screenshot to another",
+    "type": "type text or a key chord into the screenshot's window",
+}
+
+
 def pointer(*arguments):
     """The visual fallback answers in JSON on stdout and exits 0 delivered, 1 refused."""
     return subprocess.run([binary("pointer"), *arguments]).returncode
@@ -132,6 +143,14 @@ def screenshot(options):
     path = options.output or f"{tempfile.gettempdir()}/open-computer-use-{time.time_ns()}.png"
     return pointer("shot", options.app, path, *([str(options.window)] if options.window else []),
                    *(["--front"] if options.front else []))
+
+
+def pointer_input(options):
+    flags = [f"--{name}" for name in ("right", "double") if getattr(options, name, False)]
+    values = [part for name in ("text", "key") if getattr(options, name, None) is not None
+              for part in (f"--{name}", getattr(options, name))]
+    pixels = [str(getattr(options, name)) for name in POINTER_INPUT[options.command]]
+    return pointer(options.command, options.app, options.shot, *pixels, *flags, *values)
 
 
 def main(argv=None):
@@ -160,12 +179,20 @@ def main(argv=None):
     shot.add_argument("--front", action="store_true",
                       help="bring the app forward for the capture, then back; for a window that drew nothing")
     shot.add_argument("-o", "--output", help="PNG path (default: a new file in the temp directory)")
-    click = commands.add_parser("click", help="visual fallback: click a pixel of a screenshot; takes the pointer "
-                                              "and brings the app forward, then puts both back")
-    click.add_argument("app")
-    click.add_argument("shot", help="the shot token printed by the screenshot the point was chosen on")
-    click.add_argument("x", type=float, help="pixel column in that image")
-    click.add_argument("y", type=float, help="pixel row in that image")
+    for name, pixels in POINTER_INPUT.items():
+        command = commands.add_parser(name, help=f"visual fallback: {POINTER_HELP[name]}; takes the pointer "
+                                                 "and the front window for a moment, then puts both back")
+        command.add_argument("app")
+        command.add_argument("shot", help="the shot token printed by the screenshot the input was chosen on")
+        for pixel in pixels:
+            command.add_argument(pixel, type=int if pixel == "lines" else float)
+        if name == "click":
+            command.add_argument("--right", action="store_true", help="secondary click")
+            command.add_argument("--double", action="store_true", help="double-click")
+        if name == "type":
+            keys = command.add_mutually_exclusive_group(required=True)
+            keys.add_argument("--text", help="text to type; never a secret")
+            keys.add_argument("--key", help="one chord, e.g. return, cmd+a, shift+tab")
     commands.add_parser("inspect", help="the local inspector for the built-in agent", add_help=False)
     options, rest = parser.parse_known_args(argv)
     if rest and options.command != "inspect":
@@ -180,8 +207,8 @@ def main(argv=None):
             return 0
         if options.command == "screenshot":
             return screenshot(options)
-        if options.command == "click":
-            return pointer("click", options.app, options.shot, str(options.x), str(options.y))
+        if options.command in POINTER_INPUT:
+            return pointer_input(options)
         if options.command == "observe":
             with closing(Desktop(options.app)) as desktop:
                 show(desktop.observe(), text=options.text)

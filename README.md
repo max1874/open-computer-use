@@ -147,10 +147,18 @@ Some windows publish no accessibility tree: Chromium/CEF surfaces such as Steam'
 $ open-computer-use screenshot Steam --front
 {"app": "Steam", "image": "/tmp/open-computer-use-….png", "scale": 2, "shot": "SHOT", "took_focus": true, "restored": {"frontmost": true}, "window": {...}, "windows": [...]}
 $ open-computer-use click Steam SHOT X Y
-{"outcome": "delivered", "delivery": "delivered_unverified", "took_focus": true, "point": [...], "restored": {"frontmost": true, "pointer": true}, ...}
+{"outcome": "delivered", "delivery": "delivered_unverified", "took_focus": true, "points": [...], "restored": {"frontmost": true}, ...}
 ```
 
-This is not background work. `click` moves the real pointer and brings the app forward, then puts the pointer and the previously frontmost app back. `screenshot` alone takes nothing, but Chromium stops painting a covered window, so a capture that drew nothing reports `"blank": true`; `--front` brings the app forward for the capture and back. The `shot` token binds a click to the window geometry the caller looked at: a moved, resized or closed window is stale, and a point that another window still covers after activation is refused, with nothing sent. Coordinates are pixels of that image. A click can only claim `delivered_unverified`; read the result with a new screenshot. Exit codes: `0` captured or delivered, `1` refused.
+| Command | Does |
+| --- | --- |
+| `screenshot <app> [--window ID] [--front]` | Capture one window and print its geometry, its `shot` token and the app's other windows |
+| `click <app> <shot> <x> <y> [--right] [--double]` | Click, secondary-click or double-click a pixel of that image |
+| `scroll <app> <shot> <x> <y> <lines>` | Scroll at a pixel; positive lines scroll down |
+| `drag <app> <shot> <x1> <y1> <x2> <y2>` | Press at one pixel, move to the other, release |
+| `type <app> <shot> --text <text>` / `--key <chord>` | Type text, or press one chord such as `return`, `cmd+a`, `shift+tab`, into that window |
+
+This is not background work. Input moves the real pointer and brings the app forward when the window is covered (keystrokes always need it in front), then puts the pointer and the previously frontmost app back. `screenshot` alone takes nothing, but Chromium stops painting a covered window, so a capture that drew nothing reports `"blank": true`; `--front` brings the app forward for the capture and back. The `shot` token binds input to the window geometry the caller looked at: a moved, resized or closed window is stale, a point another window still covers after activation is refused, and typing is refused unless that window has the keyboard, so nothing is sent in those cases. Input can only claim `delivered_unverified`; read the result with a new screenshot. Exit codes: `0` captured or delivered, `1` refused. Text passes through process arguments, so never type a secret.
 
 The fallback is its own helper (`pointer.swift`), not part of the bridge, and the built-in agent never calls it.
 
@@ -195,8 +203,8 @@ See [remaining boundaries](todo.md).
 | `actions.py` | Observed action table and answer schema |
 | `model.py` | Decision backends and field-value helper |
 | `agent.py` | Prediction, risk approval, once-only execution and history |
-| `pointer.swift` | The visual fallback: window capture and a guarded click that restores pointer and focus |
-| `cli.py` | `observe` / `act` for an agent acting as the decision model, plus `screenshot` / `click` |
+| `pointer.swift` | The visual fallback: window capture and guarded pointer and keyboard input that restore pointer and focus |
+| `cli.py` | `observe` / `act` for an agent acting as the decision model, plus the visual-fallback commands |
 | `demo.py` | Local inspector |
 
 The [design notes](docs/design.md) explain each boundary; [comparable projects](docs/comparison.md) covers how it differs from similar tools. Inspired by [browser-use/jev-ultrafast](https://github.com/browser-use/jev-ultrafast). MIT licensed; see [LICENSE](LICENSE).

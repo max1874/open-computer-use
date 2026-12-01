@@ -20,12 +20,17 @@ test('the built-in agent cannot reach the visual fallback', async () => {
   }
 });
 
-test('a fallback click is sent only to the window on top, then restores pointer and focus', async () => {
+test('fallback input reaches only the shot window on top, then restores pointer and focus', async () => {
   const pointer = await readFile(new URL('../open_computer_use/pointer.swift', import.meta.url), 'utf8');
-  const click = pointer.slice(pointer.indexOf('func click('), pointer.indexOf('func backingScale('));
-  assert.ok(click.indexOf('token(window) == shot') < click.indexOf('cghidEventTap'));
-  assert.ok(click.indexOf('if !bringForward(') < click.indexOf('cghidEventTap'));
-  assert.ok(click.indexOf('cghidEventTap') < click.lastIndexOf('restore(previous, app: app, pointer: pointer)'));
+  const deliver = pointer.slice(pointer.indexOf('func deliver('), pointer.indexOf('func post('));
+  const input = deliver.indexOf('try input(points)');
+  for (const guard of ['token(window) == shot', 'if !bringForward(', 'if keyboard, !hasKeyboard(app, window)']) {
+    assert.ok(deliver.indexOf(guard) >= 0 && deliver.indexOf(guard) < input, guard);
+  }
+  assert.ok(input < deliver.indexOf('restore(previous, app: app, pointer: pointer)'));
+  assert.equal(pointer.match(/cghidEventTap/g).length, 1);
+  assert.equal(pointer.match(/emit\(try deliver\(/g).length + pointer.match(/emit\(try shot\(/g).length,
+               pointer.match(/emit\(try /g).length);
 });
 
 test('native row clicks cannot fall through to a physical pointer route', () => {
