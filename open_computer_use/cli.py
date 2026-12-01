@@ -165,8 +165,9 @@ def simulator(options):
     """Forward one AXe command to the single booted simulator the caller named."""
     if "--udid" in options.arguments:
         return refuse("name the simulator once, before the command; do not pass --udid")
-    listed = subprocess.run(["xcrun", "simctl", "list", "devices", "booted", "-j"],
-                            capture_output=True, text=True, check=True)
+    listed = subprocess.run(["xcrun", "simctl", "list", "devices", "booted", "-j"], capture_output=True, text=True)
+    if listed.returncode != 0:
+        return refuse(f"could not list simulators: {listed.stderr.strip()}")
     booted = [d for group in json.loads(listed.stdout)["devices"].values() for d in group]
     matches = [d["udid"] for d in booted if options.device in (d["name"], d["udid"])]
     if len(matches) != 1:
