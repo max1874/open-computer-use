@@ -1,13 +1,13 @@
 // The visual fallback, for windows the accessibility tree cannot read (Chromium/CEF
-// surfaces such as Steam). It is a separate executable on purpose: the background
-// bridge keeps no activation, pointer or screenshot path. Only a caller who chose
-// this one reaches it, one command at a time.
+// surfaces such as Steam). It is a separate module on purpose: the background
+// bridge keeps no activation, pointer or screenshot path and does not depend on
+// this one. Only a caller who chose it reaches it, one command at a time:
 //
-//   pointer shot <app> <png> [window-id] [--front]   capture one window, print its geometry
-//   pointer click <app> <shot> <x> <y> [--right] [--double]
-//   pointer scroll <app> <shot> <x> <y> <lines>      positive scrolls down
-//   pointer drag <app> <shot> <x1> <y1> <x2> <y2>
-//   pointer type <app> <shot> --text <text> | --key <chord>
+//   shot <app> <png> [window-id] [--front]   capture one window, print its geometry
+//   click <app> <shot> <x> <y> [--right] [--double]
+//   scroll <app> <shot> <x> <y> <lines>      positive scrolls down
+//   drag <app> <shot> <x1> <y1> <x2> <y2>
+//   type <app> <shot> --text <text> | --key <chord>
 //
 // Coordinates are pixels of the capture. Each command moves the real pointer and
 // brings the app forward as needed, then puts both back. The shot token binds it to
@@ -313,58 +313,60 @@ func restore(_ previous: NSRunningApplication?, app: NSRunningApplication, point
     return restored
 }
 
-/// Positional arguments, boolean flags and `--name value` options, in any order.
-var positional: [String] = [], flags: Set<String> = [], values: [String: String] = [:]
-var rest = CommandLine.arguments.dropFirst()[...]
-while let argument = rest.popFirst() {
-    if ["--text", "--key"].contains(argument), let value = rest.popFirst() { values[argument] = value }
-    else if argument.hasPrefix("--") { flags.insert(argument) }
-    else { positional.append(argument) }
-}
-
-func number(_ index: Int) throws -> Double {
-    guard index < positional.count, let value = Double(positional[index]) else {
-        throw refuse("argument \(index + 1) must be a number")
+/// Run one fallback command; prints its JSON outcome and returns the exit code
+/// (0 captured or delivered, 1 refused). Positional arguments, boolean flags and
+/// `--name value` options come in any order.
+package func pointer(_ arguments: [String]) -> Int32 {
+    var positional: [String] = [], flags: Set<String> = [], values: [String: String] = [:]
+    var rest = arguments[...]
+    while let argument = rest.popFirst() {
+        if ["--text", "--key"].contains(argument), let value = rest.popFirst() { values[argument] = value }
+        else if argument.hasPrefix("--") { flags.insert(argument) }
+        else { positional.append(argument) }
     }
-    return value
-}
-
-do {
-    guard !screenLocked() else { throw refuse("the screen is locked") }
-    let (command, count) = (positional.first ?? "", positional.count)
-    let app = count > 1 ? try resolve(positional[1]) : nil
-    switch (command, count, app) {
-    case ("shot", 3...4, let app?):
-        let id = count == 4 ? Int(positional[3]) : nil
-        if count == 4, id == nil { throw refuse("window id must be a number") }
-        emit(try shot(app, path: positional[2], windowID: id, front: flags.contains("--front")))
-    case ("click", 5, let app?):
-        let point = CGPoint(x: try number(3), y: try number(4))
-        emit(try deliver(app, shot: positional[2], at: [point]) {
-            click($0[0], right: flags.contains("--right"), double: flags.contains("--double"))
-        })
-    case ("scroll", 6, let app?):
-        let point = CGPoint(x: try number(3), y: try number(4))
-        guard let lines = Int32(exactly: try number(5)), lines != 0 else { throw refuse("lines must be a non-zero integer") }
-        emit(try deliver(app, shot: positional[2], at: [point]) { scroll($0[0], lines: lines) })
-    case ("drag", 7, let app?):
-        let points = [CGPoint(x: try number(3), y: try number(4)), CGPoint(x: try number(5), y: try number(6))]
-        emit(try deliver(app, shot: positional[2], at: points) { drag(from: $0[0], to: $0[1]) })
-    case ("type", 3, let app?):
-        switch (values["--text"], values["--key"]) {
-        case (let text?, nil):
-            emit(try deliver(app, shot: positional[2], at: [], keyboard: true) { _ in type(text) })
-        case (nil, let key?):
-            let (code, modifiers) = try chord(key)
-            emit(try deliver(app, shot: positional[2], at: [], keyboard: true) { _ in press(code, modifiers) })
-        default:
-            throw refuse("type needs exactly one of --text or --key")
+    func number(_ index: Int) throws -> Double {
+        guard index < positional.count, let value = Double(positional[index]) else {
+            throw refuse("argument \(index + 1) must be a number")
         }
-    default:
-        throw refuse("usage: pointer shot|click|scroll|drag|type <app> ... (see the header of pointer.swift)")
+        return value
     }
-} catch {
-    let detail = (error as? Failure)?.message ?? "\(error)"
-    emit(["outcome": "refused", "delivery": "not_delivered", "detail": detail])
-    exit(1)
+    do {
+        guard !screenLocked() else { throw refuse("the screen is locked") }
+        let (command, count) = (positional.first ?? "", positional.count)
+        let app = count > 1 ? try resolve(positional[1]) : nil
+        switch (command, count, app) {
+        case ("shot", 3...4, let app?):
+            let id = count == 4 ? Int(positional[3]) : nil
+            if count == 4, id == nil { throw refuse("window id must be a number") }
+            emit(try shot(app, path: positional[2], windowID: id, front: flags.contains("--front")))
+        case ("click", 5, let app?):
+            let point = CGPoint(x: try number(3), y: try number(4))
+            emit(try deliver(app, shot: positional[2], at: [point]) {
+                click($0[0], right: flags.contains("--right"), double: flags.contains("--double"))
+            })
+        case ("scroll", 6, let app?):
+            let point = CGPoint(x: try number(3), y: try number(4))
+            guard let lines = Int32(exactly: try number(5)), lines != 0 else { throw refuse("lines must be a non-zero integer") }
+            emit(try deliver(app, shot: positional[2], at: [point]) { scroll($0[0], lines: lines) })
+        case ("drag", 7, let app?):
+            let points = [CGPoint(x: try number(3), y: try number(4)), CGPoint(x: try number(5), y: try number(6))]
+            emit(try deliver(app, shot: positional[2], at: points) { drag(from: $0[0], to: $0[1]) })
+        case ("type", 3, let app?):
+            switch (values["--text"], values["--key"]) {
+            case (let text?, nil):
+                emit(try deliver(app, shot: positional[2], at: [], keyboard: true) { _ in type(text) })
+            case (nil, let key?):
+                let (code, modifiers) = try chord(key)
+                emit(try deliver(app, shot: positional[2], at: [], keyboard: true) { _ in press(code, modifiers) })
+            default:
+                throw refuse("type needs exactly one of --text or --key")
+            }
+        default:
+            throw refuse("usage: shot|click|scroll|drag|type <app> ... (see the header of Pointer.swift)")
+        }
+        return 0
+    } catch {
+        emit(["outcome": "refused", "delivery": "not_delivered", "detail": (error as? Failure)?.message ?? "\(error)"])
+        return 1
+    }
 }

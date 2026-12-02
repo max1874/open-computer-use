@@ -1,9 +1,5 @@
-.venv/
-__pycache__/
-*.pyc
-open_computer_use/bin/
-dist/
-build/
+.build/
+.swiftpm/
 recordings/
 traces/
 .DS_Store

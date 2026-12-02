@@ -1,0 +1,187 @@
+// Regression contracts. Run in CI, never on the owner's workstation.
+
+import CoreGraphics
+import XCTest
+@testable import Core
+@testable import Simulator
+
+func field(_ index: String, _ name: String, operations: [String] = ["SELECT_TEXT", "KEY_CHORD", "DRAG"]) -> Element {
+    Element(index: index, path: "0.\(index)", role: "AXTextArea", label: name, value: "Hello",
+            frame: CGRect(x: 0, y: 0, width: 100, height: 100), operations: operations)
+}
+
+final class ChoiceContracts: XCTestCase {
+    var elements = [field("1", "Source"), field("2", "Destination")]
+    var backgroundClicks: Set<String> = []
+
+    func decide(_ operation: String, _ target: String? = nil, key: String? = nil) throws -> Action {
+        try resolve(actionSpace(elements, backgroundClicks: backgroundClicks),
+                    Choice(operation: operation, target: target, key: key))
+    }
+
+    func testNumericLabelsAreDistinctFromReferencesAndKeepTheNativePath() throws {
+        elements = [("2", "0.7", "Delete"), ("15", "0.3", "2")].map {
+            Element(index: $0.0, path: $0.1, role: "AXButton", label: $0.2,
+                    frame: CGRect(x: 0, y: 0, width: 30, height: 30), operations: ["PRESS"])
+        }
+        let rows = actionSpace(elements).rows
+        XCTAssertEqual(rows.map { [$0["index"] as? String, $0["label"] as? String] }, [["e2", "Delete"], ["e15", "2"]])
+        XCTAssertEqual(try decide("PRESS", "e15").path, "0.3")
+        XCTAssertThrowsError(try decide("PRESS", "2"))
+    }
+
+    func testOptionReferencesArePrefixedWithoutChangingTheNativeChoice() throws {
+        elements[0].role = "AXPopUpButton"
+        elements[0].label = "Color"
+        elements[0].operations = ["SELECT"]
+        elements[0].options = [Option(index: "1:0", label: "Green", child: 0)]
+        let action = try decide("SELECT", "e1:0")
+        XCTAssertEqual(action.path, "0.1")
+        XCTAssertEqual(action.option?.child, 0)
+        XCTAssertEqual(action.label, "Color → Green")
+    }
+
+    func testRetiredOperationsCannotBeSelected() {
+        for operation in ["DRAG", "DRAG_POINT", "CLICK_POINT", "TYPE_KEYS", "INCREMENT", "DECREMENT"] {
+            XCTAssertThrowsError(try decide(operation, "e1"), operation)
+        }
+    }
+
+    func testClickRequiresAnObservedNativeSelectionCapability() {
+        elements[0].operations = ["CLICK"]
+        XCTAssertNil(actionSpace(elements).targets["CLICK"])
+        backgroundClicks = ["1"]
+        XCTAssertEqual(actionSpace(elements, backgroundClicks: backgroundClicks).targets["CLICK"]?["e1"]?.op, "CLICK")
+    }
+
+    func testScrollChoicesKeepContainersAndBindTheSelectedArea() throws {
+        elements = [
+            Element(index: "1", path: "0.sidebar", role: "AXScrollArea", label: "Sidebar",
+                    frame: CGRect(x: 0, y: 0, width: 200, height: 500), operations: ["SCROLL_DOWN"]),
+            Element(index: "2", path: "0.detail", role: "AXScrollArea", label: "Document",
+                    frame: CGRect(x: 200, y: 0, width: 600, height: 500), operations: ["SCROLL_UP", "SCROLL_DOWN"]),
+            Element(index: "3", path: "0.sidebar.0", role: "AXStaticText", label: "Sidebar",
+                    frame: CGRect(x: 0, y: 0, width: 200, height: 30), operations: ["CLICK"]),
+        ]
+        backgroundClicks = ["3"]
+        let table = actionSpace(elements, backgroundClicks: backgroundClicks)
+        XCTAssertEqual(table.targets["SCROLL_DOWN"]?.keys.sorted(), ["e1", "e2"])
+        XCTAssertNil(table.controls["SCROLL_DOWN"])
+        let action = try decide("SCROLL_DOWN", "e1")
+        XCTAssertEqual(action.path, "0.sidebar")
+        XCTAssertEqual(action.expectRole, "AXScrollArea")
+        XCTAssertThrowsError(try decide("SCROLL_DOWN", "e3"))
+        XCTAssertThrowsError(try decide("SCROLL_UP", "e1"))
+    }
+
+    func testScrollIsAbsentWithoutAnObservedScrollCapability() {
+        XCTAssertNil(actionSpace(elements).targets["SCROLL_DOWN"])
+        XCTAssertThrowsError(try decide("SCROLL_DOWN"))
+    }
+
+    func testUnofferedShortcutIsRefused() throws {
+        XCTAssertThrowsError(try decide("KEY_CHORD", "e1", key: "cmd+q"))
+        XCTAssertEqual(try decide("KEY_CHORD", "e1", key: "cmd+a").key, "cmd+a")
+    }
+
+    func testWindowContextIsOnlyAddedWhenItDistinguishesTargets() {
+        elements[0].window = "Document"
+        XCTAssertNil(actionSpace(elements, windows: 1).rows[0]["window"])
+        XCTAssertEqual(actionSpace(elements, windows: 2).rows[0]["window"] as? String, "Document")
+    }
+
+    func testAnUnprovenElementIsListedButOffersNothing() {
+        elements[0].identityProven = false
+        let table = actionSpace(elements)
+        XCTAssertEqual(table.rows[0]["identity_proven"] as? Bool, false)
+        XCTAssertEqual(table.rows[0]["operations"] as? [String], [])
+        XCTAssertNil(table.targets["KEY_CHORD"]?["e1"])
+    }
+}
+
+final class OutcomeContracts: XCTestCase {
+    func testFocusViolationIsTerminalButDoesNotEraseDelivery() {
+        let delivered = outcome(.success(["disposition": Delivery.deliveredUnverified.disposition, "took_focus": true]))
+        XCTAssertEqual(delivered.code, 3)
+        XCTAssertEqual(delivered.line["outcome"] as? String, "focus_violation")
+        XCTAssertEqual(delivered.line["delivery"] as? String, "delivered_unverified")
+        let lost = outcome(.failure(BridgeError(message: "reply unavailable", delivery: .uncertain, tookFocus: true)))
+        XCTAssertEqual(lost.code, 3)
+        XCTAssertEqual(lost.line["delivery"] as? String, "delivery_uncertain")
+    }
+
+    func testOnlyAProvenRefusalIsSafeToRetry() {
+        XCTAssertEqual(outcome(.failure(BridgeError(message: "no such element"))).code, 1)
+        XCTAssertEqual(outcome(.failure(BridgeError(message: "stale: the observed process restarted"))).line["outcome"]
+                       as? String, "stale")
+        for delivery in [Delivery.uncertain, .deliveredUnverified] {
+            let result = outcome(.failure(BridgeError(message: "timed out", delivery: delivery)))
+            XCTAssertEqual(result.code, 2)
+            XCTAssertTrue((result.line["detail"] as? String)?.hasSuffix("Read the window before sending anything else.") == true)
+        }
+        XCTAssertEqual(outcome(.success([:])).line["delivery"] as? String, "delivered_unverified")
+        XCTAssertEqual(outcome(.success(["verified": true])).line["delivery"] as? String, "delivered_verified")
+    }
+
+    func testSettingsChangeIsRefusedUnlessTheCallerAllowsIt() {
+        let refused = machineWideRefusal(bundle: "com.apple.systempreferences", app: "System Settings",
+                                         operation: "PRESS", allowed: false)
+        XCTAssertEqual(refused?.delivery, .notDelivered)
+        XCTAssertNil(machineWideRefusal(bundle: "com.apple.systempreferences", app: "System Settings",
+                                        operation: "CLICK", allowed: false))
+        XCTAssertNil(machineWideRefusal(bundle: "com.apple.systempreferences", app: "System Settings",
+                                        operation: "PRESS", allowed: true))
+        XCTAssertNil(machineWideRefusal(bundle: "com.apple.TextEdit", app: "TextEdit", operation: "PRESS", allowed: false))
+    }
+
+    func testPrintedLinesKeepTheirKeyOrderAndText() {
+        let line: JSON = ["index": "e1", "role": "Button", "label": "发送 \"now\"", "checked": false, "selection": [0, 2]]
+        XCTAssertEqual(line.text, #"{"index": "e1", "role": "Button", "label": "发送 \"now\"", "checked": false, "selection": [0, 2]}"#)
+    }
+}
+
+final class SimulatorContracts: XCTestCase {
+    func box(_ x: Double, _ y: Double, _ width: Double = 40, _ height: Double = 40) -> [String: Any] {
+        ["x": x, "y": y, "width": width, "height": height]
+    }
+
+    func screen(_ children: [[String: Any]]) -> [Element] {
+        var nodes = flatten([["role": "AXApplication", "AXLabel": "Ferry", "frame": box(0, 0, 400, 800),
+                              "pid": 7, "children": children]])
+        nameUnnamed(&nodes)
+        return elements(nodes)
+    }
+
+    func testAnUnnamedControlIsNamedByWhatItContains() {
+        let found = screen([["role": "AXButton", "AXLabel": " ", "frame": box(10, 10),
+                             "children": [["role": "AXImage", "AXLabel": "Attach file", "frame": box(10, 10)]]]])
+        XCTAssertEqual(found.map(\.label), ["Attach file"])
+        XCTAssertEqual(found.first?.operations, ["PRESS"])
+    }
+
+    func testOnlyEnabledVisibleControlsOfferAnything() {
+        let found = screen([
+            ["role": "AXButton", "AXLabel": "Send", "enabled": false, "frame": box(10, 10)],
+            ["role": "AXButton", "AXLabel": "Below", "frame": box(10, 900)],
+            ["role": "AXTextArea", "AXLabel": "Message", "frame": box(10, 100, 200, 40)],
+        ])
+        XCTAssertEqual(found.map(\.label), ["Message"])
+        XCTAssertEqual(found.first?.operations, ["PASTE_TEXT"])
+    }
+
+    func testTwoControlsWithOneIdentityAreNotActionable() {
+        let found = screen([["role": "AXButton", "AXLabel": "Dictate", "frame": box(10, 10)],
+                            ["role": "AXButton", "AXLabel": "Dictate", "frame": box(60, 10)],
+                            ["role": "AXButton", "AXLabel": "Dictate", "AXUniqueId": "mic", "frame": box(110, 10)]])
+        XCTAssertEqual(found.map(\.identityProven), [false, false, true])
+        let table = actionSpace(found, controls: ["WAIT"])
+        XCTAssertEqual(table.targets["PRESS"]?.keys.sorted(), ["e3"])
+        XCTAssertEqual(table.controls.keys.sorted(), ["WAIT"])
+    }
+
+    func testOnlyListedAXeCommandsPassThrough() {
+        for outside in ["agent", "remote", "init", "serve", "shutdown", "list-devices", "device-port"] {
+            XCTAssertFalse(passthrough.contains(outside), outside)
+        }
+    }
+}
