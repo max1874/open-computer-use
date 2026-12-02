@@ -96,23 +96,36 @@ an element listed with `"identity_proven": false` cannot be acted on.
 
 ## iOS Simulator
 
-Background work too: input goes into the simulator, not through the Mac.
+Background work too: input goes into the simulator, not through the Mac. The
+same loop, with `sim <device>` in front:
 
 ```bash
-open-computer-use sim <device> describe-ui --minimal-keys   # labels, ids, frames in points
-open-computer-use sim <device> tap --label 'Attach file'    # or --id, or -x 120 -y 400
-open-computer-use sim <device> type 'hello'
-open-computer-use sim <device> screenshot --output shot.png
-open-computer-use sim <device> hinge set closed             # iPhone Duo: closed, 130, open
+open-computer-use sim <device> observe                       # add --text for the visible text
+open-computer-use sim <device> act <fingerprint> PRESS e3
+open-computer-use sim <device> act <fingerprint> PASTE_TEXT e4 --text 'hello'
 ```
 
-`<device>` is a booted simulator's name or UDID; everything after the command
-goes to AXe (`axe help <command>`; also `swipe`, `gesture`, `key-combo`,
-`button`, `displays`, `batch`). Coordinates are points (`displays` gives the
-size). System sheets such as the photo picker are missing from `describe-ui`:
-tap them by coordinates read off a screenshot. `"didError": false` means sent;
-take a screenshot or `describe-ui` to read the result. Boot or shut down only a
-simulator this task owns. If AXe is missing, ask the user before installing it.
+`<device>` is a booted simulator's name or UDID. `PRESS` taps the element and
+`PASTE_TEXT` taps a field and types at the end of its text; `WAIT` is the only control.
+The outcome line reads like a Mac one. Typed text passes through the iOS
+keyboard, so `verified: false` with what the field reads means autocorrection or
+capitalisation changed it. A `refused` touch that says the element is covered
+sent nothing: something lies on top (an open menu, or a system sheet such as the
+photo picker that the table cannot see; the header then says `covered`). Close
+it first, or work the sheet through the commands below.
+
+Any other first word goes to AXe unchanged (`axe help <command>`):
+
+```bash
+open-computer-use sim <device> screenshot --output shot.png
+open-computer-use sim <device> tap -x 120 -y 400             # points; `displays` gives the size
+open-computer-use sim <device> key 41                         # HID keycode: escape
+open-computer-use sim <device> hinge set closed               # iPhone Duo: closed, 130, open
+```
+
+Those taps are not checked against anything, so read a screenshot first and
+read the screen back after. Boot or shut down only a simulator this task owns.
+If AXe is missing, ask the user before installing it.
 
 ## Visual fallback
 

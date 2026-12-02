@@ -2,7 +2,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-const source = await readFile(new URL('../open_computer_use/axbridge.swift', import.meta.url), 'utf8');
+const read = (path) => readFile(new URL(`../${path}`, import.meta.url), 'utf8');
+const source = await read('Sources/Bridge/Bridge.swift');
 
 test('the native bridge has no activation, cursor delivery or screenshot escape hatch', () => {
   for (const forbidden of [/\.activate\s*\(/, /cghidEventTap/, /mouseEventSource/,
@@ -13,27 +14,52 @@ test('the native bridge has no activation, cursor delivery or screenshot escape 
   assert.match(source, /unsupported background operation/);
 });
 
-test('the bridge client cannot reach the visual fallback or the simulator', async () => {
-  for (const file of ['actions.py', 'desktop.py']) {
-    const text = await readFile(new URL(`../open_computer_use/${file}`, import.meta.url), 'utf8');
-    assert.doesNotMatch(text, /["']pointer["']/, file);
-    assert.doesNotMatch(text, /["']axe["']/, file);
+test('the background bridge cannot reach the visual fallback or the simulator', async () => {
+  const manifest = await read('Package.swift');
+  assert.match(manifest, /\.target\(name: "Bridge", dependencies: \["Core"\]\)/);
+  assert.match(manifest, /\.target\(name: "Core"\)/);
+  for (const path of ['Sources/Bridge/Bridge.swift', 'Sources/Core/Table.swift', 'Sources/Core/Outcome.swift']) {
+    const text = await read(path);
+    assert.doesNotMatch(text, /^import (Pointer|Simulator)$/m, path);
+    assert.doesNotMatch(text, /"axe"/, path);
   }
 });
 
 test('the simulator route runs only listed AXe commands on one resolved simulator', async () => {
-  const cli = await readFile(new URL('../open_computer_use/cli.py', import.meta.url), 'utf8');
-  const listed = cli.slice(cli.indexOf('SIMULATOR_COMMANDS = ('), cli.indexOf('def simulator('));
+  const simulator = await read('Sources/Simulator/Simulator.swift');
+  const listed = simulator.slice(simulator.indexOf('package let passthrough = ['), simulator.indexOf('package func simulator('));
   for (const outside of ['agent', 'remote', 'init', 'serve', 'shutdown', 'list-devices', 'device-port']) {
     assert.doesNotMatch(listed, new RegExp(`"${outside}"`), outside);
   }
-  assert.match(cli, /choices=SIMULATOR_COMMANDS/);
-  assert.equal(cli.match(/\["axe",/g).length, 1);
-  assert.match(cli, /"--udid", matches\[0\]\]/);
+  assert.match(simulator, /case _ where passthrough\.contains\(command\):/);
+  assert.equal(simulator.match(/\["axe"\]/g).length, 1);
+  assert.match(simulator, /guard !rest\.contains\("--udid"\)/);
+  const calls = simulator.match(/try run\(\[[\s\S]*?capture:/g);
+  assert.equal(calls.length, 6);
+  for (const call of calls) assert.match(call, /"--udid", udid/, call);
+});
+
+test('a simulated touch lands only on the element it was chosen for', async () => {
+  const simulator = await read('Sources/Simulator/Simulator.swift');
+  const act = simulator.slice(simulator.indexOf('func act('), simulator.indexOf('func settled('));
+  const touch = act.indexOf('deliver(udid, at: point');
+  for (const guard of ['screen.fingerprint.hasPrefix(positional[0])', 'try resolve(screen.table, choice)',
+                       'landing.pid == screen.pid', 'lands(landing, on: target, in: screen)',
+                       'let typing = textOperations.contains(action.operation) ? text : nil']) {
+    assert.ok(act.indexOf(guard) >= 0 && act.indexOf(guard) < touch, guard);
+  }
+  assert.match(act, /deliver\(udid, at: point, typing: typing\)/);
+  // After the tap has gone out, nothing in deliver may report not_delivered.
+  const deliver = simulator.slice(simulator.indexOf('func deliver('), simulator.indexOf('func frontmost('));
+  const afterTap = deliver.slice(deliver.indexOf('guard tap.status == 0'));
+  assert.doesNotMatch(afterTap, /return \.failure\(error\)/);
+  const raised = afterTap.match(/BridgeError\(/g).length;
+  assert.ok(raised >= 3);
+  assert.equal((afterTap.match(/delivery: \.uncertain\)/g) || []).length, raised);
 });
 
 test('fallback input reaches only the shot window on top, then restores pointer and focus', async () => {
-  const pointer = await readFile(new URL('../open_computer_use/pointer.swift', import.meta.url), 'utf8');
+  const pointer = await read('Sources/Pointer/Pointer.swift');
   const deliver = pointer.slice(pointer.indexOf('func deliver('), pointer.indexOf('func post('));
   const input = deliver.indexOf('try input(points)');
   for (const guard of ['token(window) == shot', 'if !bringForward(', 'if keyboard, !hasKeyboard(app, window)']) {

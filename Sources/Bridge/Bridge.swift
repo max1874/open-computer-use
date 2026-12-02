@@ -1,18 +1,15 @@
-// axbridge — one atomic accessibility snapshot, one guarded execution, over a
-// long-lived JSON-RPC pipe. This is the desktop counterpart of a DOM snapshot:
-// it turns a macOS app into an indexed table of elements and the operations
-// each one actually supports, and it executes a chosen operation by path.
-//
-// The process stays alive for the whole session (`axbridge serve`) so a step
-// costs one accessibility traversal, not a process launch.
-//
-// Build: scripts/build.sh (swiftc, no dependencies).
+// The background executor: one atomic accessibility snapshot, one guarded
+// execution. This is the desktop counterpart of a DOM snapshot: it turns a macOS
+// app into an indexed table of elements and the operations each one actually
+// supports, and it executes a chosen operation by path. It has no activation,
+// pointer or screenshot path, and this module cannot reach the one that does.
 //
 // Accessibility helpers follow `cu` (Max's computer-use skill), MIT.
 
 import AppKit
 import ApplicationServices
 import Carbon
+import Core
 import CryptoKit
 import Foundation
 
@@ -21,7 +18,6 @@ import Foundation
 // System-wide means this helper process, not the user's other AX clients.
 let axReadTimeout: Float = 0.25
 let axWriteTimeout: Float = 1.0
-AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), axReadTimeout)
 var axReadFailure: AXError?
 
 func recordRead(_ result: AXError) {
@@ -195,23 +191,6 @@ func frontmostApp() -> NSRunningApplication? {
 
 // MARK: - Apps
 
-enum Delivery: String {
-    case notDelivered = "not_delivered"
-    case uncertain = "delivery_uncertain"
-    case deliveredUnverified = "delivered_unverified"
-    case deliveredVerified = "delivered_verified"
-
-    var disposition: [String: String] {
-        ["delivery": rawValue, "retry": self == .notDelivered ? "safe" : "unsafe"]
-    }
-}
-
-struct BridgeError: Error {
-    let message: String
-    var delivery: Delivery = .notDelivered
-    var tookFocus = false
-}
-
 func mutationError(_ result: AXError, _ message: String) -> BridgeError {
     // A timeout can be a modal action that ran but never answered. Never resend it.
     let refused: Set<AXError> = [.actionUnsupported, .attributeUnsupported, .illegalArgument,
@@ -292,7 +271,6 @@ struct Observation {
     let proven: Set<String>
 }
 var observations: [String: Observation] = [:]
-var observationOrder: [String] = []
 
 func runningApp(_ query: String) throws -> NSRunningApplication {
     let lower = query.lowercased()
@@ -382,54 +360,6 @@ let containerRoles: Set<String> = [
     kAXListRole, kAXOutlineRole, kAXTableRole, kAXWindowRole, kAXApplicationRole, "AXLayoutArea",
 ]
 
-struct Element {
-    var index: String
-    var path: String
-    var role: String
-    var subrole: String
-    var identifier: String
-    var label: String
-    var value: String
-    var enabled: Bool
-    var secure: Bool
-    var focused: Bool
-    var checked: Bool?
-    var selected: Bool?
-    var frame: CGRect
-    var operations: [String]
-    var options: [[String: Any]]
-    var describe: String
-    var window = ""
-    var identityProven = false
-    var subtreeTruncated = false
-    var selection: [Int]?
-
-    var json: [String: Any] {
-        var out: [String: Any] = [
-            "index": index,
-            "path": path,
-            "role": role,
-            "label": label,
-            "value": value,
-            "enabled": enabled,
-            "operations": identityProven ? operations : [],
-            "identity_proven": identityProven,
-            "window": window,
-            "subtree_truncated": subtreeTruncated,
-            "frame": [Int(frame.minX), Int(frame.minY), Int(frame.width), Int(frame.height)],
-        ]
-        if secure { out["secure"] = true }
-        if !subrole.isEmpty { out["subrole"] = subrole }
-        if !identifier.isEmpty { out["identifier"] = identifier }
-        if focused { out["focused"] = true }
-        if let selection { out["selection"] = selection }
-        if let checked { out["checked"] = checked }
-        if let selected { out["selected"] = selected }
-        if !options.isEmpty { out["options"] = options }
-        return out
-    }
-}
-
 /// Standard window controls carry a verbose AXHelp ("this button also has an
 /// action to zoom…") that would crowd out their actual identity.
 let subroleNames: [String: String] = [
@@ -509,14 +439,14 @@ func containedText(_ element: AXUIElement, depth: Int = 3, pieces: Int = 4) -> S
 }
 
 /// Options of a popup button, when its menu is exposed while closed.
-func popupOptions(_ element: AXUIElement, index: String) -> [[String: Any]] {
+func popupOptions(_ element: AXUIElement, index: String) -> [Option] {
     var pool = children(element)
     if pool.count == 1, string(pool[0], kAXRoleAttribute) == kAXMenuRole { pool = children(pool[0]) }
-    var out: [[String: Any]] = []
+    var out: [Option] = []
     for (i, item) in pool.enumerated() where string(item, kAXRoleAttribute) == kAXMenuItemRole {
         let title = string(item, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { continue }
-        out.append(["index": "\(index):\(out.count + 1)", "label": title, "child": i])
+        out.append(Option(index: "\(index):\(out.count + 1)", label: title, child: i))
         if out.count >= 60 { break }
     }
     return out
@@ -601,11 +531,11 @@ func backgroundClickTarget(_ element: AXUIElement) -> (element: AXUIElement, att
 
 /// Resolve only observed CLICK targets, sharing child reads across their paths.
 /// Large lists can contain over a thousand titles under the same ancestors.
-func backgroundClickIndices(_ snap: Snapshot) -> [String] {
-    snap.elements.filter { item in
+func backgroundClickIndices(_ snap: Snapshot) -> Set<String> {
+    Set(snap.elements.filter { item in
         item.identityProven && item.operations.contains("CLICK")
             && snap.targets[item.path].map { backgroundClickTarget($0.element) != nil } == true
-    }.map { $0.index }
+    }.map { $0.index })
 }
 
 struct Snapshot {
@@ -615,7 +545,7 @@ struct Snapshot {
     var window: String
     var windowFrame: CGRect
     var elements: [Element]
-    var menus: [[String: Any]]
+    var menus: [MenuEntry]
     var text: String
     var fingerprint: String
     var truncated: Bool
@@ -711,7 +641,7 @@ final class Walker {
                 } else {
                     if clickOnly { content += 1 } else { actionable += 1 }
                     let index = String(elements.count + 1)
-                    var options: [[String: Any]] = []
+                    var options: [Option] = []
                     if ops.contains("SELECT") { options = popupOptions(element, index: index) }
                     var value = string(element, kAXValueAttribute)
                     if value.count > 200 { value = String(value.prefix(197)) + "..." }
@@ -724,20 +654,18 @@ final class Walker {
                             index: index,
                             path: path,
                             role: role,
-                            subrole: string(element, kAXSubroleAttribute),
                             identifier: string(element, kAXIdentifierAttribute),
                             label: name,
                             value: checked == nil ? value : "",
                             enabled: enabled,
                             secure: secure,
-                            focused: bool(element, kAXFocusedAttribute) ?? false,
                             checked: checked,
                             selected: bool(element, kAXSelectedAttribute),
                             frame: rect,
                             operations: ops,
                             options: options,
-                            describe: describe(element),
                             window: scopeName,
+                            identityProven: false,
                             selection: !secure && editableRoles.contains(role)
                                 ? textRange(element).map { [$0.location, $0.length] } : nil
                         ))
@@ -759,13 +687,13 @@ final class Walker {
 /// An inactive app does not validate its menus: every item comes back disabled,
 /// and titles that depend on document state go stale. The app must be active
 /// for this list to mean anything.
-var menuCache: [pid_t: (titles: [[String: Any]], read: Date)] = [:]
+var menuCache: [pid_t: (titles: [MenuEntry], read: Date)] = [:]
 
-func menuItems(_ app: NSRunningApplication, limit: Int) -> [[String: Any]] {
+func menuItems(_ app: NSRunningApplication, limit: Int) -> [MenuEntry] {
     if let cached = menuCache[app.processIdentifier], Date().timeIntervalSince(cached.read) < 5 {
         return cached.titles
     }
-    var out: [[String: Any]] = []
+    var out: [MenuEntry] = []
     guard let bar = children(appElement(app)).first(where: { string($0, kAXRoleAttribute) == kAXMenuBarRole })
     else { return out }
     // Submenus that list the system's services or the user's file history are
@@ -784,17 +712,14 @@ func menuItems(_ app: NSRunningApplication, limit: Int) -> [[String: Any]] {
             let sub = children(item)
             let submenu = sub.count == 1 && string(sub[0], kAXRoleAttribute) == kAXMenuRole ? children(sub[0]) : []
             if submenu.isEmpty {
-                out.append(["index": "m\(out.count + 1)", "path": "\(menuTitle)>\(title)", "label": "\(menuTitle) > \(title)"])
+                out.append(MenuEntry(index: "m\(out.count + 1)", path: "\(menuTitle)>\(title)", label: "\(menuTitle) > \(title)"))
             } else {
                 for leaf in submenu {
                     guard string(leaf, kAXRoleAttribute) == kAXMenuItemRole else { continue }
                     let leafTitle = string(leaf, kAXTitleAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !leafTitle.isEmpty, bool(leaf, kAXEnabledAttribute) ?? true else { continue }
-                    out.append([
-                        "index": "m\(out.count + 1)",
-                        "path": "\(menuTitle)>\(title)>\(leafTitle)",
-                        "label": "\(menuTitle) > \(title) > \(leafTitle)",
-                    ])
+                    out.append(MenuEntry(index: "m\(out.count + 1)", path: "\(menuTitle)>\(title)>\(leafTitle)",
+                                    label: "\(menuTitle) > \(title) > \(leafTitle)"))
                     if out.count >= limit { break }
                 }
             }
@@ -923,22 +848,13 @@ func snapshot(app query: String, windowIndex: Int?, includeMenus: Bool, limit: I
         unprovenRoles: Dictionary(uniqueKeysWithValues: surfaces.map { ($0.element, competingRoles[$0.path, default: []]) }))
 }
 
-func snapshotJSON(_ snap: Snapshot) -> [String: Any] {
+/// Keep the references of one snapshot that `act` may use, under a new token.
+func register(_ snap: Snapshot) -> String {
     let token = UUID().uuidString
     let published = Set(snap.elements.map { $0.path } + snap.surfaces.compactMap { $0["path"] as? String })
     observations[token] = Observation(instance: snap.instance, targets: snap.targets.filter { published.contains($0.key) },
         proven: Set(snap.elements.filter { $0.identityProven }.map { $0.path }))
-    observationOrder.append(token)
-    if observationOrder.count > 16 { observations.removeValue(forKey: observationOrder.removeFirst()) }
-    return [
-        "app": snap.app, "pid": Int(snap.pid), "bundle": snap.bundle, "window": snap.window,
-        "process_instance": snap.instance, "observation": token, "windows": snap.surfaces,
-        "window_frame": [Int(snap.windowFrame.minX), Int(snap.windowFrame.minY), Int(snap.windowFrame.width), Int(snap.windowFrame.height)],
-        "elements": snap.elements.map { $0.json }, "background_clicks": backgroundClickIndices(snap),
-        "menus": snap.menus, "active": snap.active, "text": snap.text, "fingerprint": snap.fingerprint,
-        "truncated": snap.truncated, "complete": snap.complete, "nodes_observed": snap.nodesObserved,
-        "truncations": snap.truncations,
-    ]
+    return token
 }
 
 func observedTarget(_ request: [String: Any], app: NSRunningApplication) throws -> ObservedTarget {
@@ -1286,7 +1202,6 @@ func executeAction(_ request: [String: Any], app: NSRunningApplication, op: Stri
         return ["detail": current, "mechanism": target.attribute]
     case "KEY_CHORD":
         guard let key = request["key"] as? String else { throw BridgeError(message: "KEY_CHORD needs a key") }
-        let editingKeys = Set("cmd+a cmd+c cmd+x cmd+v cmd+z cmd+shift+z cmd+left cmd+right left right up down shift+left shift+right alt+left alt+right shift+alt+left shift+alt+right delete forwarddelete tab shift+tab return escape".split(separator: " ").map(String.init))
         guard editingKeys.contains(key) else { throw BridgeError(message: "unsupported field editing key") }
         try focus(element, pid: pid)
         // Native selection also works when an inactive app has not validated Edit > Select All.
@@ -1452,24 +1367,7 @@ func executeAction(_ request: [String: Any], app: NSRunningApplication, op: Stri
     }
 }
 
-// MARK: - RPC
-
-func freshPermissions() throws -> [String: Any] {
-    let child = Process()
-    child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-    child.arguments = ["status"]
-    let pipe = Pipe()
-    child.standardOutput = pipe
-    child.standardError = FileHandle.nullDevice
-    try child.run()
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    child.waitUntilExit()
-    guard child.terminationStatus == 0,
-        let status = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-        throw BridgeError(message: "could not recheck macOS permissions")
-    }
-    return status
-}
+// MARK: - Entry points
 
 /// libsystem_sandbox's check, which has no public header. With no operation it
 /// answers whether the process runs under Seatbelt at all.
@@ -1490,100 +1388,74 @@ func statusJSON() -> [String: Any] {
     ]
 }
 
-func handle(_ request: [String: Any]) -> [String: Any] {
-    let id = request["id"] as? Int ?? 0
-    let method = request["method"] as? String ?? ""
+/// One observed window, and the token that names the references `act` may use.
+package struct Page {
+    package let app: String
+    package let bundle: String
+    package let window: String
+    package let active: Bool
+    package let fingerprint: String
+    package let complete: Bool
+    package let truncated: Bool
+    package let truncations: [[String: Any]]
+    package let elements: [Element]
+    package let menus: [MenuEntry]
+    package let backgroundClicks: Set<String>
+    package let windows: Int
+    package let text: String
+    package let instance: String
+    package let observation: String
+}
+
+/// Each entry point starts clean: one command is one observation or one operation.
+func begin() {
+    AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), axReadTimeout)
     axReadFailure = nil
     dispatchStarted = false
+}
+
+/// Observe the app; with `instance`, refuse if the process is no longer the one observed before.
+package func observe(_ app: String, instance: String? = nil) throws -> Page {
+    begin()
+    if let instance, try processInstance(runningApp(app).processIdentifier) != instance {
+        throw BridgeError(message: "stale: the observed process restarted")
+    }
+    let snap = try snapshot(app: app, windowIndex: nil, includeMenus: true, limit: 250, maxDepth: DEFAULT_MAX_DEPTH)
+    return Page(app: snap.app, bundle: snap.bundle, window: snap.window, active: snap.active,
+                fingerprint: snap.fingerprint, complete: snap.complete, truncated: snap.truncated,
+                truncations: snap.truncations, elements: snap.elements, menus: snap.menus,
+                backgroundClicks: backgroundClickIndices(snap), windows: snap.surfaces.count, text: snap.text,
+                instance: snap.instance, observation: register(snap))
+}
+
+/// Execute one request against an observation made by this process.
+package func act(_ request: [String: Any]) -> Result<[String: Any], BridgeError> {
+    begin()
     do {
-        if let expected = request["process_instance"] as? String,
-            let query = request["app"] as? String {
-            let app = try runningApp(query)
-            guard try processInstance(app.processIdentifier) == expected else {
-                throw BridgeError(message: "stale: the observed process restarted")
-            }
+        var result = try execute(request)
+        if result["disposition"] == nil {
+            result["disposition"] = (result["verified"] as? Bool == true ? Delivery.deliveredVerified
+                                     : .deliveredUnverified).disposition
         }
-        switch method {
-        case "status":
-            return ["id": id, "ok": true, "result": try freshPermissions()]
-        case "apps":
-            let front = frontmostPID()
-            let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
-                .map {
-                    [
-                        "pid": Int($0.processIdentifier), "name": $0.localizedName ?? "",
-                        "bundle": $0.bundleIdentifier ?? "", "frontmost": $0.processIdentifier == front,
-                    ] as [String: Any]
-                }
-            return ["id": id, "ok": true, "result": ["apps": apps]]
-        case "snapshot":
-            guard let name = request["app"] as? String else { throw BridgeError(message: "snapshot needs app") }
-            let snap = try snapshot(
-                app: name,
-                windowIndex: request["window"] as? Int,
-                includeMenus: (request["menus"] as? Bool) ?? true,
-                limit: (request["limit"] as? Int) ?? 250,
-                maxDepth: (request["depth"] as? Int) ?? DEFAULT_MAX_DEPTH
-            )
-            return ["id": id, "ok": true, "result": snapshotJSON(snap)]
-        case "act":
-            var result = try execute(request)
-            let delivery: Delivery = result["verified"] as? Bool == true ? .deliveredVerified : .deliveredUnverified
-            if result["disposition"] == nil { result["disposition"] = delivery.disposition }
-            return ["id": id, "ok": true, "result": result]
-        case "ping":
-            return ["id": id, "ok": true, "result": ["pong": true]]
-        default:
-            throw BridgeError(message: "unknown method \"\(method)\"")
-        }
-    } catch let error as BridgeError {
-        let delivery: Delivery = method == "act" && dispatchStarted && error.delivery == .notDelivered
-            ? .deliveredUnverified : error.delivery
-        return ["id": id, "ok": false, "error": error.message,
-                "disposition": delivery.disposition, "took_focus": error.tookFocus]
+        return .success(result)
+    } catch var error as BridgeError {
+        // Input already left for the app: whatever went wrong after it cannot be a refusal.
+        if dispatchStarted, error.delivery == .notDelivered { error.delivery = .deliveredUnverified }
+        return .failure(error)
     } catch {
-        let delivery: Delivery = method == "act" ? .uncertain : .notDelivered
-        return ["id": id, "ok": false, "error": "\(error)", "disposition": delivery.disposition]
+        return .failure(BridgeError(message: "\(error)", delivery: .uncertain))
     }
 }
 
-func emit(_ payload: [String: Any]) {
-    guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return }
-    FileHandle.standardOutput.write(data)
-    FileHandle.standardOutput.write(Data("\n".utf8))
+package func status() -> [String: Any] {
+    begin()
+    return statusJSON()
 }
 
-let arguments = Array(CommandLine.arguments.dropFirst())
-let usage = """
-axbridge — accessibility snapshots and guarded execution for open-computer-use
-
-  axbridge serve                 JSON-RPC over stdin/stdout, one request per line
-  axbridge status                permissions and frontmost app, as JSON
-  axbridge snapshot <app>        one indexed element table, as JSON
-
-Methods in serve mode: status, apps, snapshot, act, ping.
-"""
-
-switch arguments.first {
-case "serve":
-    // A long-lived process: a step costs one traversal, not a process launch.
-    setvbuf(stdout, nil, _IOLBF, 0)
-    while let line = readLine(strippingNewline: true) {
-        guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
-        guard let data = line.data(using: .utf8),
-            let request = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else {
-            emit(["id": 0, "ok": false, "error": "malformed request"])
-            continue
-        }
-        emit(handle(request))
+package func runningApps() -> [[String: Any]] {
+    let front = frontmostPID()
+    return NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.map {
+        ["pid": Int($0.processIdentifier), "name": $0.localizedName ?? "", "bundle": $0.bundleIdentifier ?? "",
+         "frontmost": $0.processIdentifier == front]
     }
-case "status":
-    emit(statusJSON())
-case "snapshot":
-    guard arguments.count > 1 else { print(usage); exit(1) }
-    emit(handle(["id": 1, "method": "snapshot", "app": arguments[1]]))
-default:
-    print(usage)
-    exit(arguments.isEmpty ? 0 : 1)
 }

@@ -1,0 +1,11 @@
+#!/bin/sh
+# The installed command: the release build of this checkout, rebuilt first when a
+# source is newer than the binary, so a `git pull` here is the update.
+set -eu
+root="$(cd "$(dirname "$0")/.." && pwd -P)"
+binary="$root/.build/release/open-computer-use"
+if [ ! -x "$binary" ] || [ -n "$(find "$root/Sources" "$root/Package.swift" -newer "$binary" -print -quit)" ]; then
+  swift build --quiet -c release --package-path "$root" --product open-computer-use >&2
+  touch "$binary"  # an unchanged build leaves the old timestamp
+fi
+exec "$binary" "$@"

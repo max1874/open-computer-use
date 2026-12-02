@@ -1,11 +1,11 @@
 #!/bin/sh
 # install.sh — put open-computer-use on this Mac for coding agents. Idempotent.
 #
-#   1. the native helpers (accessibility bridge, visual fallback), compiled from this checkout
-#   2. `open-computer-use` on PATH, as an editable uv tool that follows this checkout
+#   1. `open-computer-use`, one Swift executable compiled from this checkout
+#   2. on PATH as ~/.local/bin/open-computer-use, which runs this checkout's build
 #   3. the skill, into every agent skill directory that exists
 #
-# Re-run after moving this repository: the tool and the bridge both live in it.
+# Re-run after moving this repository: the command lives in it.
 #
 # Piped from curl there is no checkout beside the script: it puts the latest release (or
 # the tag given with `sh -s -- vX.Y.Z`) in ~/.local/share/open-computer-use/repo and runs
@@ -31,13 +31,20 @@ esac
 
 REPO="$(cd "$(dirname "$0")" && pwd -P)"
 
-"$REPO/scripts/build.sh" >/dev/null
-echo "bridge: $REPO/open_computer_use/bin/axbridge"
+# The launcher rebuilds when a source is newer than the binary: a `git pull` here is the update.
+# Build before removing anything, so a failed build leaves the old command in place.
+"$REPO/bin/open-computer-use" --version >/dev/null
 
-# --editable: a `git pull` here is the update, and the bridge rebuilds itself
-# when its source is newer than the binary.
-uv tool install --quiet --force --python 3.12 --editable "$REPO"
-echo "command: $(command -v open-computer-use || echo "open-computer-use (add ~/.local/bin to PATH)")"
+# Versions before 0.2 were a Python package installed as a uv tool.
+if command -v uv >/dev/null 2>&1 && uv tool list 2>/dev/null | grep -q '^open-computer-use '; then
+  uv tool uninstall --quiet open-computer-use
+fi
+mkdir -p "$HOME/.local/bin"
+rm -f "$HOME/.local/bin/open-computer-use"  # never write through an old link
+printf '#!/bin/sh\nexec "%s/bin/open-computer-use" "$@"\n' "$REPO" > "$HOME/.local/bin/open-computer-use"
+chmod +x "$HOME/.local/bin/open-computer-use"
+echo "command: $HOME/.local/bin/open-computer-use ($("$REPO/bin/open-computer-use" --version))"
+command -v open-computer-use >/dev/null || echo "  add ~/.local/bin to PATH"
 
 # SKILL.md is copied, never linked: Claude Code and Codex both skip a skill whose
 # SKILL.md is a symlink, silently. The skill directory itself may be a link to this
