@@ -1,13 +1,6 @@
-"""Native background desktop operations; the model-driven Agent is optional."""
+"""Native background desktop operations, driven by a caller that chooses each one."""
 
 from .desktop import Desktop, StaleWindow
 
-__all__ = ["Agent", "Desktop", "StaleWindow"]
+__all__ = ["Desktop", "StaleWindow"]
 __version__ = "0.1.1"
-
-
-def __getattr__(name):
-    if name == "Agent":
-        from .agent import Agent
-        return Agent
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

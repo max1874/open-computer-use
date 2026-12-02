@@ -234,18 +234,6 @@ class Desktop:
         page["observed_at"] = time.time()
         return page
 
-    def permissions(self):
-        """Recheck permissions in a new process, including mid-session grants."""
-        return self.bridge.call("status")
-
-    def fresh(self, page):
-        """Has the window's semantic state survived since this observation?"""
-        try:
-            now = self.bridge.call("fingerprint", app=self.app, limit=self.limit, process_instance=self.instance)
-        except BridgeError:
-            return False
-        return now["fingerprint"] == page["fingerprint"]
-
     def act(self, action, page, text=None):
         """Execute one chosen action. A refused guard raises; nothing runs twice."""
         operation = action["operation"]

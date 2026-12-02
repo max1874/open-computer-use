@@ -1517,23 +1517,6 @@ func handle(_ request: [String: Any]) -> [String: Any] {
                 maxDepth: (request["depth"] as? Int) ?? DEFAULT_MAX_DEPTH
             )
             return ["id": id, "ok": true, "result": snapshotJSON(snap)]
-        case "fingerprint":
-            // The same semantic material as a snapshot, minus the menus and the
-            // JSON for the element table. That is a smaller answer, not a
-            // cheaper question: the traversal is identical and the accessibility
-            // reads are what the time goes on, so this costs within noise of a
-            // full snapshot — 77 ms against 68 ms on Calculator, 125 against 117
-            // on Finder. Anything that wants a genuinely cheap staleness check
-            // needs a different question, not this one with less returned.
-            guard let name = request["app"] as? String else { throw BridgeError(message: "fingerprint needs app") }
-            let snap = try snapshot(
-                app: name,
-                windowIndex: request["window"] as? Int,
-                includeMenus: false,
-                limit: (request["limit"] as? Int) ?? 250,
-                maxDepth: (request["depth"] as? Int) ?? DEFAULT_MAX_DEPTH
-            )
-            return ["id": id, "ok": true, "result": ["fingerprint": snap.fingerprint, "window": snap.window]]
         case "act":
             var result = try execute(request)
             let delivery: Delivery = result["verified"] as? Bool == true ? .deliveredVerified : .deliveredUnverified
@@ -1569,7 +1552,7 @@ axbridge — accessibility snapshots and guarded execution for open-computer-use
   axbridge status                permissions and frontmost app, as JSON
   axbridge snapshot <app>        one indexed element table, as JSON
 
-Methods in serve mode: status, apps, snapshot, fingerprint, act, ping.
+Methods in serve mode: status, apps, snapshot, act, ping.
 """
 
 switch arguments.first {

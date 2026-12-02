@@ -1,4 +1,4 @@
-"""CLI delivery facts are independent of the optional model loop."""
+"""CLI delivery facts."""
 import contextlib
 import io
 import json
@@ -14,13 +14,11 @@ from open_computer_use.desktop import BridgeError, Desktop, UnknownOutcome, disp
 
 
 class CLIContracts(unittest.TestCase):
-    def test_core_imports_do_not_load_optional_dependencies(self):
-        # No site-packages: a CLI import must not need the installed Agent extra.
+    def test_the_cli_has_no_runtime_dependencies(self):
+        # No site-packages: the CLI imports with the standard library alone.
         root = str(Path(__file__).resolve().parents[1])
         subprocess.run([sys.executable, "-S", "-c",
-                        "import sys; sys.path.insert(0, sys.argv[1]); import open_computer_use.cli; "
-                        "assert not {'httpx', 'open_computer_use.agent', 'open_computer_use.demo'} & sys.modules.keys()",
-                        root], check=True)
+                        "import sys; sys.path.insert(0, sys.argv[1]); import open_computer_use.cli", root], check=True)
 
     def test_focus_violation_is_terminal_but_does_not_erase_delivery(self):
         for failed_reply in (False, True):

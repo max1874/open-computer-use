@@ -13,8 +13,8 @@ test('the native bridge has no activation, cursor delivery or screenshot escape 
   assert.match(source, /unsupported background operation/);
 });
 
-test('the built-in agent cannot reach the visual fallback or the simulator', async () => {
-  for (const file of ['agent.py', 'model.py', 'actions.py', 'desktop.py', 'demo.py']) {
+test('the bridge client cannot reach the visual fallback or the simulator', async () => {
+  for (const file of ['actions.py', 'desktop.py']) {
     const text = await readFile(new URL(`../open_computer_use/${file}`, import.meta.url), 'utf8');
     assert.doesNotMatch(text, /["']pointer["']/, file);
     assert.doesNotMatch(text, /["']axe["']/, file);
