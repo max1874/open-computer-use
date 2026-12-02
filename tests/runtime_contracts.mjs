@@ -13,8 +13,8 @@ test('the native bridge has no activation, cursor delivery or screenshot escape 
   assert.match(source, /unsupported background operation/);
 });
 
-test('the built-in agent cannot reach the visual fallback or the simulator', async () => {
-  for (const file of ['agent.py', 'model.py', 'actions.py', 'desktop.py', 'demo.py']) {
+test('the bridge client cannot reach the visual fallback or the simulator', async () => {
+  for (const file of ['actions.py', 'desktop.py']) {
     const text = await readFile(new URL(`../open_computer_use/${file}`, import.meta.url), 'utf8');
     assert.doesNotMatch(text, /["']pointer["']/, file);
     assert.doesNotMatch(text, /["']axe["']/, file);
@@ -43,6 +43,15 @@ test('fallback input reaches only the shot window on top, then restores pointer 
   assert.equal(pointer.match(/cghidEventTap/g).length, 1);
   assert.equal(pointer.match(/emit\(try deliver\(/g).length + pointer.match(/emit\(try shot\(/g).length,
                pointer.match(/emit\(try /g).length);
+});
+
+test('only an unread identifier can stand in for a present one', () => {
+  assert.match(source, /unreadIdentifier: unknown\.contains\(kAXIdentifierAttribute\)/);
+  const walk = source.slice(source.indexOf('func walk('), source.indexOf('// Offscreen and zero-size'));
+  assert.match(walk, /identity\.identifier\.isEmpty && attributeCache\?\[element\]\?\.unreadIdentifier == true/);
+  assert.match(walk, /if identifierUnread \{\s*unreadIDs/);
+  const match = source.slice(source.indexOf('func couldMatch('), source.indexOf('func runningApp('));
+  assert.match(match, /identity\.identifier\.isEmpty \|\| identity\.identifier == other\.identity\.identifier \|\| other\.identifierUnread/);
 });
 
 test('native row clicks cannot fall through to a physical pointer route', () => {

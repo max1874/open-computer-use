@@ -1,17 +1,16 @@
-"""The command line: let a coding agent be the decision model.
+"""The command line: a coding agent is the decision model.
 
     open-computer-use observe TextEdit
     open-computer-use act TextEdit 3f9a1c2e7b10 TYPE_TEXT e4 --text 'Hello'
 
-`observe` prints the same element table the built-in decision model is shown.
-`act` executes one operation on it through the same native bridge, then prints
-the next observation. `screenshot`, `click`, `scroll`, `drag` and `type` are the
-visual fallback for windows that table cannot read; they run in a separate helper
-the built-in agent never uses. `sim` drives an iOS Simulator through AXe, also
-outside the built-in agent. Every invocation starts its own bridge, and the bridge's
-observation tokens live only as long as that process, so `act` observes afresh
-and refuses unless the window's fingerprint is still the one the caller chose
-from: the decision and the execution stay on one observed state.
+`observe` prints an app's element table. `act` executes one operation on it
+through the native bridge, then prints the next observation. `screenshot`,
+`click`, `scroll`, `drag` and `type` are the visual fallback for windows that
+table cannot read, in a separate helper. `sim` drives an iOS Simulator through
+AXe. Every invocation starts its own bridge, and the bridge's observation tokens
+live only as long as that process, so `act` observes afresh and refuses unless
+the window's fingerprint is still the one the caller chose from: the decision and
+the execution stay on one observed state.
 """
 
 import argparse
@@ -232,14 +231,8 @@ def main(argv=None):
     sim.add_argument("device", help="booted simulator name or UDID")
     sim.add_argument("action", choices=SIMULATOR_COMMANDS, metavar="command")
     sim.add_argument("arguments", nargs=argparse.REMAINDER)
-    commands.add_parser("inspect", help="the local inspector for the built-in agent", add_help=False)
-    options, rest = parser.parse_known_args(argv)
-    if rest and options.command != "inspect":
-        parser.error(f"unrecognized arguments: {' '.join(rest)}")
+    options = parser.parse_args(argv)
     try:
-        if options.command == "inspect":
-            from .demo import main as inspect
-            return inspect(rest)
         if options.command in {"status", "apps"}:
             with closing(Bridge()) as bridge:
                 emit(bridge.call(options.command))

@@ -1,14 +1,11 @@
 [project]
 name = "open-computer-use"
 version = "0.1.1"
-description = "A macOS computer-use agent that chooses instead of generating. Native background execution without activating apps."
+description = "Coding agents use native macOS apps in the background: accessibility observation and guarded execution without activating apps."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = []
-
-[project.optional-dependencies]
-agent = ["httpx[http2]>=0.28,<1"]
 
 [project.urls]
 Homepage = "https://github.com/max1874/open-computer-use"
@@ -25,7 +22,7 @@ packages = ["open_computer_use"]
 artifacts = ["open_computer_use/bin/axbridge", "open_computer_use/bin/pointer"]
 
 [dependency-groups]
-dev = ["ruff>=0.14,<1", "open-computer-use[agent]"]
+dev = ["ruff>=0.14,<1"]
 
 [tool.ruff]
 line-length = 120

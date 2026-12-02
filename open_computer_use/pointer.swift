@@ -1,7 +1,7 @@
 // The visual fallback, for windows the accessibility tree cannot read (Chromium/CEF
 // surfaces such as Steam). It is a separate executable on purpose: the background
-// bridge keeps no activation, pointer or screenshot path, and the built-in agent
-// never reaches this one. Only a caller who chose it does, one command at a time.
+// bridge keeps no activation, pointer or screenshot path. Only a caller who chose
+// this one reaches it, one command at a time.
 //
 //   pointer shot <app> <png> [window-id] [--front]   capture one window, print its geometry
 //   pointer click <app> <shot> <x> <y> [--right] [--double]

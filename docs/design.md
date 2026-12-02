@@ -1,12 +1,14 @@
 # One background execution path
 
-The essential variables are the requested result in the target app and zero foreground-focus theft throughout that task. The input is one app and one natural-language goal:
+The essential variables are the requested result in the target app and zero foreground-focus theft throughout that task. The input is one app and a caller, usually a coding agent, that chooses each step:
 
 ```text
 native observation → indexed operation/target choices → one guarded execution → native read-back
 ```
 
-`actions.py` owns the pure table and answer schema. Model element refs use an `e` prefix (for example `e15`) so a numeric button label such as `2` cannot be mistaken for the reference itself. The prefix never enters a native path or identity; menu refs already have their own `m` prefix. `model.py` asks an OpenAI-compatible chat backend or Jev and validates its choice against that table. `Agent` owns prediction, risk approval and execution; public commands publish one snapshot. One history method owns identity and input redaction, and one observation method invalidates refusals when the window changes.
+`actions.py` owns the pure table. Element refs use an `e` prefix (for example `e15`) so a numeric button label such as `2` cannot be mistaken for the reference itself. The prefix never enters a native path or identity; menu refs already have their own `m` prefix. `cli.py` resolves the caller's operation and ref against that table and refuses anything it does not offer.
+
+The built-in Agent (a model backend, risk approval, history, an inspector and an eval runner) was removed on 2026-12-02 (Max: "删"). Every caller was already a coding agent driving `observe` / `act` through the skill, and the measured comparison with agent-desktop that day ran through that route only. The last commit with it is `151eb18`.
 
 ## Delivery boundary
 
@@ -14,7 +16,7 @@ The native bridge has no app-activation, mouse-event or screenshot entry point. 
 
 ## Visual fallback
 
-A window with no accessibility tree (Steam's Chromium/CEF client answers with an error and no windows) cannot be a background task. Rather than stop the user's work there, `screenshot`, `click`, `scroll`, `drag` and `type` run a separate helper, `pointer.swift`, which the built-in agent never imports. The bridge's source guards stay as they are.
+A window with no accessibility tree (Steam's Chromium/CEF client answers with an error and no windows) cannot be a background task. Rather than stop the user's work there, `screenshot`, `click`, `scroll`, `drag` and `type` run a separate helper, `pointer.swift`, which the bridge client never imports. The bridge's source guards stay as they are.
 
 `screenshot` captures one window of the app through `screencapture -l`, which needs Screen Recording and takes no focus. Chromium stops painting a covered window, so a uniform capture is reported as `blank`; `--front` activates the app for the capture and restores the previous frontmost app. Helper processes inside the app's bundle count as the app, because Chromium apps draw their windows from them.
 
@@ -32,32 +34,22 @@ File-name fields identified by native `AXFilename` are item labels: they are nam
 
 App-local field focus and selection remain necessary for editing. Keyboard events are addressed to the process and restricted to the existing editing operations. Opening popup/menu buttons is withheld because AppKit can activate the app to show the menu. Already-open menus remain observable. Menu-bar commands are offered only when the target is already active; it is never activated to obtain them.
 
-Native actions can themselves affect focus. Endpoint `took_focus` facts are diagnostic samples, not a continuous guarantee. Acceptance observes macOS activation events independently over the entire task, and reads the resulting application state independently of `DONE`. A transient focus steal fails, even if focus returns before the action reply. A focus fact already returned by input must survive a failed post-action observation.
+Native actions can themselves affect focus. Endpoint `took_focus` facts are diagnostic samples, not a continuous guarantee. Acceptance observes macOS activation events independently over the entire task, and reads the resulting application state independently of the caller's own verdict. A transient focus steal fails, even if focus returns before the action reply. A focus fact already returned by input must survive a failed post-action observation.
 
 ## Observation and identity
 
 Snapshots include accessible windows and open menus. Control and content publication budgets are separate from the bounded full-surface identity census. Offscreen and zero-size controls are not offered, but unpublished competitors still count toward uniqueness. Unknown competing names and incomplete enumeration prevent identity proof. A fully enumerated surface with only one node of a role has no competing name to resolve. Optional diagnostic-description failures must not invalidate an already-proven role/ID; unknown editable security subroles still fail closed.
 
-Each observation holds bounded references bound to PID plus process start time. Role, label and optional identifier must be unique within the same native surface. Execution re-identifies against a fresh census, so reordered child indices cannot silently select another element. Process replacement invalidates the observation.
+Each observation holds bounded references bound to PID plus process start time. Role, label and optional identifier must be unique within the same native surface. An identifier the app answers as absent (`kAXErrorNoValue`, an unsupported attribute, or any other non-fatal answer except `kAXErrorFailure`) is taken as a fact, so that node is not the one carrying an identifier; only a read that failed with `kAXErrorFailure` leaves an empty identifier that might hide any value. Before 2026-12-02 both counted as unknown, and Dou's sidebar 定时任务 button (identifier `clock`) was refused because three offscreen `定时任务.md` chips in the chat, with no identifier, counted as possible matches. Execution re-identifies against a fresh census, so reordered child indices cannot silently select another element. Process replacement invalidates the observation.
 
 AX metadata is batched and cached only for a traversal. Secure classification precedes values and diagnostics; secure descendants are not traversed. Unknown editable subroles are treated as secure. Secure writes skip value read-back and public history excludes their input.
 
-Freshness compares semantic state, including values and selection, without geometry. Text generation and accepting `DONE` require a fresh window; individual input guards its target. This scope is a heuristic about unrelated changes, not proof they are irrelevant.
+Freshness compares semantic state, including values and selection, without geometry: `act` refuses as `stale` unless the fingerprint the caller chose from still matches, and individual input guards its target. This scope is a heuristic about unrelated changes, not proof they are irrelevant.
 
 ## Results and failures
 
-Delivery is `not_delivered`, `delivery_uncertain`, `delivered_unverified` or `delivered_verified`. Only proven pre-dispatch refusal is retry-safe. The agent consumes decisions once and records execution before observation; uncertain input stops without replay. Window changes show progress, not causation or final task success. The caller's outcome check decides whether `DONE` is justified.
+Delivery is `not_delivered`, `delivery_uncertain`, `delivered_unverified` or `delivered_verified`. Only proven pre-dispatch refusal is retry-safe. `act` sends one operation once; uncertain input exits `2` without replay. Window changes show progress, not causation or final task success; only the caller's read-back of the result does.
 
 Read and write AX deadlines are separate. A read failure invalidates the observation. Request/reply exchange and helper replacement share one lock; timeout or malformed reply discards the helper so late replies cannot contaminate another request. Permission probes use a fresh process.
 
-## Model and inspector
-
-One request chooses the operation, a speculative target for each operation, field values where supported, and risk. Only the matching target head executes. Jev returns choices; its field values use the text helper. Chat returns JSON schema or JSON object output. Both are validated at the same boundary. Token-logprob reconstruction and probability charts are absent.
-
-The inspector displays the table, pending decision, risk and executed history. It binds to loopback, checks Host/Origin, requires a startup token and serializes commands. It has no activation control. Its `DONE` state remains a model claim unless an outcome check supplied evidence.
-
-Budgets remain 40 operations, 80 decisions and three consecutive unchanged actions. History also records each pre-action fingerprint and editing parameters. Two delivered matching state/action pairs block a third input, including A → B → A cycles; refusals do not count and WAIT is exempt. The check runs before field-value generation, uses the existing redacted history path, and rechecks freshness before refusing. No parallel counter or planner state is added. A blocked repetition does not establish task completion or progress in hidden fields.
-
-The native CLI and optional model Agent share execution and delivery semantics, not a claim of whole-task completion. A delivered command is not a completed goal; `verified` is a goal reading, not full-interval focus evidence. Known endpoint focus facts stop the Agent and survive dispatch errors; CLI actions report them as `focus_violation` (exit 3). A caller may pass the existing full-task observer as `focus_check`, checked before a command, after prediction/value preparation and after the command. False or unavailable evidence stops further input. The acceptance owner continues observing through cleanup; it alone can establish the complete interval. No new session service or second activation observer is introduced.
-
-The core package has no runtime dependencies. Agent imports are lazy, and only the optional `agent` extra loads HTTP/model and Inspector code. The separate model choices, speculative heads and Jev text helper remain in that optional layer: their decision contract is unchanged in this cleanup. Replacing that contract or dropping standalone Agent mode remains a separate measured product decision.
+Endpoint focus facts returned by input are reported as `focus_violation` (exit 3) even when the post-action observation fails. A delivered command is not a completed goal, and `took_focus: false` is not full-interval evidence; the acceptance owner observes activation through cleanup.
