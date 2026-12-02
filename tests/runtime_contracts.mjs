@@ -44,9 +44,16 @@ test('a simulated touch lands only on the element it was chosen for', async () =
   const act = simulator.slice(simulator.indexOf('func act('), simulator.indexOf('func settled('));
   const touch = act.indexOf('deliver(udid, at: point');
   for (const guard of ['screen.fingerprint.hasPrefix(positional[0])', 'try resolve(screen.table, choice)',
-                       'landing.pid == screen.pid', 'target.frame.insetBy(dx: -1, dy: -1).contains(landing.frame)']) {
+                       'landing.pid == screen.pid', 'lands(landing, on: target, in: screen.nodes)',
+                       'let typing = textOperations.contains(action.operation) ? text : nil']) {
     assert.ok(act.indexOf(guard) >= 0 && act.indexOf(guard) < touch, guard);
   }
+  assert.match(act, /deliver\(udid, at: point, typing: typing\)/);
+  // After the tap has gone out, nothing in deliver may report not_delivered.
+  const deliver = simulator.slice(simulator.indexOf('func deliver('), simulator.indexOf('func frontmost('));
+  const afterTap = deliver.slice(deliver.indexOf('guard tap.status == 0'));
+  assert.doesNotMatch(afterTap, /return \.failure\(error\)|BridgeError\(message: [^)]*\)\)$/m);
+  assert.equal((afterTap.match(/delivery: \.uncertain/g) || []).length, 3);
 });
 
 test('fallback input reaches only the shot window on top, then restores pointer and focus', async () => {

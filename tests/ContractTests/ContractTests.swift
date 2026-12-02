@@ -179,6 +179,24 @@ final class SimulatorContracts: XCTestCase {
         XCTAssertEqual(table.controls.keys.sorted(), ["WAIT"])
     }
 
+    func testATouchLandsOnlyOnTheElementOrWhatItContains() {
+        var nodes = flatten([["role": "AXApplication", "AXLabel": "Ferry", "frame": box(0, 0, 400, 800), "pid": 7,
+                              "children": [
+                                  ["role": "AXTextArea", "AXLabel": "Message", "frame": box(0, 400, 400, 200), "pid": 7,
+                                   "children": [["role": "AXStaticText", "AXLabel": "Hi", "frame": box(10, 410), "pid": 7]]],
+                                  ["role": "AXButton", "AXLabel": "Photos", "frame": box(20, 450, 200, 40), "pid": 7],
+                              ]]])
+        nameUnnamed(&nodes)
+        let field = elements(nodes).first { $0.label == "Message" }!
+        let landing = { (path: String) in nodes.first { $0.path == path }! }
+        XCTAssertTrue(lands(landing("0.0"), on: field, in: nodes))
+        XCTAssertTrue(lands(landing("0.0.0"), on: field, in: nodes))
+        // The menu item lies inside the field's frame, but it is not the field.
+        XCTAssertFalse(lands(landing("0.1"), on: field, in: nodes))
+        // A container larger than the field is not the field either.
+        XCTAssertFalse(lands(landing("0"), on: field, in: nodes))
+    }
+
     func testOnlyListedAXeCommandsPassThrough() {
         for outside in ["agent", "remote", "init", "serve", "shutdown", "list-devices", "device-port"] {
             XCTAssertFalse(passthrough.contains(outside), outside)

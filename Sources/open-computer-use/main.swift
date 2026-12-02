@@ -107,8 +107,9 @@ func show(_ page: Page, text: Bool = false) {
 }
 
 /// The bridge request for one action, carrying the identity it must still find.
-func request(_ action: Action, on page: Page, text: String?) -> [String: Any] {
-    var request: [String: Any] = ["app": page.app, "op": action.op, "process_instance": page.instance,
+func request(_ action: Action, app: String, on page: Page, text: String?) -> [String: Any] {
+    // The caller's own query: a pid or bundle id may be what tells two same-named apps apart.
+    var request: [String: Any] = ["app": app, "op": action.op, "process_instance": page.instance,
                                   "observation": page.observation]
     if let path = action.path {
         request["path"] = path
@@ -157,7 +158,7 @@ func act(_ arguments: Arguments) throws -> Int32 {
         let refusal = machineWideRefusal(bundle: page.bundle, app: page.app, operation: operation,
                                          allowed: arguments.flags.contains("--machine-wide"))
         let result: Result<[String: Any], BridgeError> = refusal.map { .failure($0) }
-            ?? Bridge.act(request(action, on: page, text: text))
+            ?? Bridge.act(request(action, app: app, on: page, text: text))
         if case .success = result { usleep(useconds_t(settleMilliseconds(operation) * 1000)) }
         (line, code) = outcome(result)
     }
@@ -220,4 +221,8 @@ func main(_ arguments: [String]) -> Int32 {
     }
 }
 
+// Each line reaches the caller as it is printed, so an outcome survives a later crash,
+// and a reader that goes away is an error, not a signal that kills the command mid-way.
+setvbuf(stdout, nil, _IOLBF, 0)
+signal(SIGPIPE, SIG_IGN)
 exit(main(Array(CommandLine.arguments.dropFirst())))

@@ -89,6 +89,7 @@ struct Node {
 struct Screen {
     let header: JSON
     let pid: Int
+    let nodes: [Node]
     let elements: [Element]
     let table: Table
     let text: String
@@ -194,8 +195,11 @@ func describe(_ udid: String, device: String) throws -> Screen {
     let cover = try hit(udid, CGPoint(x: screen.midX, y: screen.midY)).flatMap { hit in
         nodes.contains(where: { $0.pid == hit.pid }) ? nil : hit
     }
-    let material = ([udid, cover.map { "\($0.pid)|\($0.role)|\($0.name)" } ?? ""] + nodes.map { "\($0.role)|\($0.identifier)|\($0.name)|\($0.value)|\($0.enabled)" })
-        .joined(separator: "\u{2}")
+    // Which nodes are published under which reference is state too: a scroll that brings
+    // other controls on screen leaves every node's text alone but moves `e1` to another one.
+    let material = ([udid, cover.map { "\($0.pid)|\($0.role)|\($0.name)" } ?? ""]
+        + nodes.map { "\($0.role)|\($0.identifier)|\($0.name)|\($0.value)|\($0.enabled)" }
+        + published.map { "\($0.index)=\($0.path)" }).joined(separator: "\u{2}")
     let fingerprint = SHA256.hash(data: Data(material.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
     let root = nodes.first(where: { $0.role == "AXApplication" })
     var header: JSON = ["app": root?.name ?? "", "device": device, "fingerprint": String(fingerprint.prefix(12))]
@@ -204,7 +208,7 @@ func describe(_ udid: String, device: String) throws -> Screen {
         header["covered"] = "\(cover.role.dropFirst(2))\(name) from another process is in front of this app; "
             + "this table is what lies beneath it"
     }
-    return Screen(header: header, pid: root?.pid ?? 0, elements: published, table: actionSpace(published, controls: ["WAIT"]), text: text,
+    return Screen(header: header, pid: root?.pid ?? 0, nodes: nodes, elements: published, table: actionSpace(published, controls: ["WAIT"]), text: text,
                   fingerprint: fingerprint)
 }
 
@@ -236,28 +240,35 @@ func act(_ udid: String, device: String, _ arguments: [String]) throws -> Int32 
     guard action.op != "WAIT" else {
         usleep(150_000)
         emit(["operation": "WAIT", "label": "WAIT", "outcome": "waited", "delivery": "not_delivered"])
+        let after = try describe(udid, device: device)
+        show(after.header, after.table)
         return 0
     }
     // The element's frame in the tree the fingerprint was just checked against.
     guard let target = screen.elements.first(where: { $0.path == action.path }) else {
         return refuse("the target is not on this screen")
     }
+    let typing = textOperations.contains(action.operation) ? text : nil
+    // A tap puts the cursor where it lands, so text would go into the middle of what is there.
+    if typing != nil, !target.value.isEmpty {
+        return refuse("\(action.label) already holds text, and a tap would put the cursor in the middle of it; nothing was sent")
+    }
     let point = CGPoint(x: target.frame.midX, y: target.frame.midY)
     let landing = try hit(udid, point)
-    guard let landing, landing.pid == screen.pid, target.frame.insetBy(dx: -1, dy: -1).contains(landing.frame) else {
+    guard let landing, landing.pid == screen.pid, lands(landing, on: target, in: screen.nodes) else {
         let found = landing.map { "\($0.role.dropFirst(2)) \(quote($0.name))" } ?? "nothing readable"
         _ = refuse("\(action.label) is covered at its centre by \(found); nothing was sent. Close what covers it first.")
         show(screen.header, screen.table)
         return 1
     }
     let before = frontmost()
-    var result = deliver(udid, at: point, typing: text).map {
+    var result = deliver(udid, at: point, typing: typing).map {
         $0.merging(["detail": target.label.isEmpty ? target.role : target.label,
                     "took_focus": tookFocus(before, frontmost())]) { _, new in new }
     }
     let after = Result { try settled(udid, device: device) }
     // Typed keys pass through autocorrection and autocapitalisation, so the field is read back.
-    if case .success(var delivered) = result, let text, !target.secure, target.value.isEmpty,
+    if case .success(var delivered) = result, let text = typing, !target.secure,
        case .success(let screen) = after, case let fields = screen.elements.filter({
            $0.role == target.role && $0.identifier == target.identifier && $0.label == target.label
        }), fields.count == 1, let field = fields.first {
@@ -274,6 +285,21 @@ func act(_ udid: String, device: String, _ arguments: [String]) throws -> Int32 
     return code
 }
 
+/// The touch lands on the chosen element, on something inside it, or on a wrapper with
+/// exactly its frame (a pop-up button around its own button), never on something else
+/// that happens to lie within its frame (an open menu over a large field).
+func lands(_ landing: Node, on target: Element, in nodes: [Node]) -> Bool {
+    func same(_ a: CGRect, _ b: CGRect) -> Bool {
+        abs(a.minX - b.minX) < 0.5 && abs(a.minY - b.minY) < 0.5 && abs(a.width - b.width) < 0.5
+            && abs(a.height - b.height) < 0.5
+    }
+    return nodes.contains { node in
+        let inside = node.path == target.path || node.path.hasPrefix(target.path + ".")
+        let wrapper = target.path.hasPrefix(node.path + ".") && same(node.frame, target.frame)
+        return (inside || wrapper) && node.role == landing.role && node.pid == landing.pid && same(node.frame, landing.frame)
+    }
+}
+
 /// The screen once iOS has finished animating: two reads in a row agree, or the last of five.
 func settled(_ udid: String, device: String) throws -> Screen {
     var screen = try describe(udid, device: device)
@@ -286,26 +312,33 @@ func settled(_ udid: String, device: String) throws -> Screen {
     return screen
 }
 
-/// Tap the point and, for text, type it into the field the tap focused.
+/// Tap the point and, for text, type it into the field the tap focused. Once the tap
+/// has gone out, no failure can be a refusal.
 func deliver(_ udid: String, at point: CGPoint, typing text: String?) -> Result<[String: Any], BridgeError> {
+    let tap: Ran
     do {
-        let tap = try run(["--output", "json", "tap", "-x", String(Double(point.x)), "-y", String(Double(point.y)),
-                           "--udid", udid], capture: true)
-        guard tap.status == 0 else {
-            // AXe may have touched the screen before it failed.
-            return .failure(BridgeError(message: "AXe tap failed: \(tap.error)", delivery: .uncertain))
-        }
-        guard let text else { return .success(["mechanism": "AXe tap"]) }
-        usleep(300_000)  // the keyboard comes up before keys reach the field
-        let typed = try run(["--output", "json", "type", "--stdin", "--udid", udid], capture: true, input: text)
-        guard typed.status == 0 else {
-            return .failure(BridgeError(message: "AXe type failed after the tap: \(typed.error)", delivery: .deliveredUnverified))
-        }
-        return .success(["mechanism": "AXe tap, then type"])
+        tap = try run(["--output", "json", "tap", "-x", String(Double(point.x)), "-y", String(Double(point.y)),
+                       "--udid", udid], capture: true)
     } catch let error as BridgeError {
-        return .failure(error)
+        return .failure(error)  // AXe never started
     } catch {
         return .failure(BridgeError(message: "\(error)"))
+    }
+    guard tap.status == 0 else {
+        // AXe may have touched the screen before it failed.
+        return .failure(BridgeError(message: "AXe tap failed: \(tap.error)", delivery: .uncertain))
+    }
+    guard let text else { return .success(["mechanism": "AXe tap"]) }
+    usleep(300_000)  // the keyboard comes up before keys reach the field
+    do {
+        let typed = try run(["--output", "json", "type", "--stdin", "--udid", udid], capture: true, input: text)
+        guard typed.status == 0 else {
+            return .failure(BridgeError(message: "AXe type failed after the tap: \(typed.error)", delivery: .uncertain))
+        }
+        return .success(["mechanism": "AXe tap, then type"])
+    } catch {
+        let message = (error as? BridgeError)?.message ?? "\(error)"
+        return .failure(BridgeError(message: "the tap landed, then typing failed: \(message)", delivery: .uncertain))
     }
 }
 
@@ -349,12 +382,20 @@ func process(_ executable: String, _ arguments: [String], capture: Bool = true, 
     child.standardError = error
     if input != nil { child.standardInput = stdin }
     try child.run()
+    // Drain stderr alongside stdout, so neither pipe can fill and stall the child.
+    var errors = Data()
+    let drained = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        errors = error.fileHandleForReading.readDataToEndOfFile()
+        drained.signal()
+    }
     if let input {
-        stdin.fileHandleForWriting.write(Data(input.utf8))
+        try stdin.fileHandleForWriting.write(contentsOf: Data(input.utf8))
         try stdin.fileHandleForWriting.close()
     }
     let data = capture ? output.fileHandleForReading.readDataToEndOfFile() : Data()
-    let message = String(decoding: error.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    drained.wait()
+    let message = String(decoding: errors, as: UTF8.self)
     child.waitUntilExit()
     if !capture, !message.isEmpty { FileHandle.standardError.write(Data(message.utf8)) }
     return Ran(status: child.terminationStatus, output: data,

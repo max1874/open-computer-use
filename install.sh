@@ -31,13 +31,14 @@ esac
 
 REPO="$(cd "$(dirname "$0")" && pwd -P)"
 
+# The launcher rebuilds when a source is newer than the binary: a `git pull` here is the update.
+# Build before removing anything, so a failed build leaves the old command in place.
+"$REPO/bin/open-computer-use" --version >/dev/null
+
 # Versions before 0.2 were a Python package installed as a uv tool.
 if command -v uv >/dev/null 2>&1 && uv tool list 2>/dev/null | grep -q '^open-computer-use '; then
   uv tool uninstall --quiet open-computer-use
 fi
-
-# The launcher rebuilds when a source is newer than the binary: a `git pull` here is the update.
-"$REPO/bin/open-computer-use" --version >/dev/null
 mkdir -p "$HOME/.local/bin"
 rm -f "$HOME/.local/bin/open-computer-use"  # never write through an old link
 printf '#!/bin/sh\nexec "%s/bin/open-computer-use" "$@"\n' "$REPO" > "$HOME/.local/bin/open-computer-use"
