@@ -92,8 +92,8 @@ Some windows publish no accessibility tree: Chromium/CEF surfaces such as Steam'
 
 ```console
 $ open-computer-use screenshot Steam --front
-{"app": "Steam", "image": "/tmp/open-computer-use-….png", "scale": 2, "shot": "SHOT", "took_focus": true, "restored": {"frontmost": true}, "window": {...}, "windows": [...]}
-$ open-computer-use click Steam SHOT X Y
+{"app": "Steam", "image": "/tmp/open-computer-use-….png", "scale": 2, "shot": "<shot>", "took_focus": true, "restored": {"frontmost": true}, "window": {...}, "windows": [...]}
+$ open-computer-use click Steam <shot> <x> <y>
 {"outcome": "delivered", "delivery": "delivered_unverified", "took_focus": true, "points": [...], "restored": {"frontmost": true}, ...}
 ```
 
@@ -105,7 +105,7 @@ $ open-computer-use click Steam SHOT X Y
 | `drag <app> <shot> <x1> <y1> <x2> <y2>` | Press at one pixel, move to the other, release |
 | `type <app> <shot> --text <text>` / `--key <chord>` | Type text, or press one chord such as `return`, `cmd+a`, `shift+tab`, into that window |
 
-This is not background work. Input moves the real pointer and brings the app forward when the window is covered (keystrokes always need it in front), then puts the pointer and the previously frontmost app back. `screenshot` alone takes nothing, but Chromium stops painting a covered window, so a capture that drew nothing reports `"blank": true`; `--front` brings the app forward for the capture and back. The `shot` token binds input to the window geometry the caller looked at: a moved, resized or closed window is stale, a point another window still covers after activation is refused, and typing is refused unless that window has the keyboard, so nothing is sent in those cases. Input can only claim `delivered_unverified`; read the result with a new screenshot. Exit codes: `0` captured or delivered, `1` refused. Text passes through process arguments, so never type a secret.
+This is not background work. Input moves the real pointer and brings the app forward when the window is covered (keystrokes always need it in front), then puts the pointer and the previously frontmost app back. `screenshot` alone takes nothing, but Chromium stops painting a covered window, so a capture that drew nothing reports `"blank": true`; `--front` brings the app forward for the capture and back. The `shot` token binds input to the window geometry the caller looked at: a moved, resized or closed window is stale, a point another window still covers after activation is refused, and typing is refused unless that window has the keyboard, so nothing is sent in those cases. Input can only claim `delivered_unverified`; read the result with a new screenshot. On real Steam the refusals and the capture were exercised (2026-12-01); clicking, scrolling, dragging and typing into it were not. Exit codes: `0` captured or delivered, `1` refused. Text passes through process arguments, so never type a secret.
 
 The fallback is its own module (`Sources/Pointer`); the bridge module does not depend on it, so it cannot reach it.
 
