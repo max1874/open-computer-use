@@ -106,7 +106,7 @@ open-computer-use sim <device> act <fingerprint> PASTE_TEXT e4 --text 'hello'
 ```
 
 `<device>` is a booted simulator's name or UDID. `PRESS` taps the element and
-`PASTE_TEXT` taps a field and types at the cursor; `WAIT` is the only control.
+`PASTE_TEXT` taps a field and types at the end of its text; `WAIT` is the only control.
 The outcome line reads like a Mac one. Typed text passes through the iOS
 keyboard, so `verified: false` with what the field reads means autocorrection or
 capitalisation changed it. A `refused` touch that says the element is covered

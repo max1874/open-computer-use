@@ -182,19 +182,32 @@ final class SimulatorContracts: XCTestCase {
     func testATouchLandsOnlyOnTheElementOrWhatItContains() {
         var nodes = flatten([["role": "AXApplication", "AXLabel": "Ferry", "frame": box(0, 0, 400, 800), "pid": 7,
                               "children": [
-                                  ["role": "AXTextArea", "AXLabel": "Message", "frame": box(0, 400, 400, 200), "pid": 7,
-                                   "children": [["role": "AXStaticText", "AXLabel": "Hi", "frame": box(10, 410), "pid": 7]]],
+                                  ["role": "AXCell", "AXLabel": "Row", "frame": box(0, 400, 400, 200), "pid": 7,
+                                   "children": [["role": "AXStaticText", "AXLabel": "Hi", "frame": box(10, 410), "pid": 7],
+                                                ["role": "AXButton", "AXLabel": "Delete", "frame": box(300, 410), "pid": 7]]],
                                   ["role": "AXButton", "AXLabel": "Photos", "frame": box(20, 450, 200, 40), "pid": 7],
                               ]]])
         nameUnnamed(&nodes)
-        let field = elements(nodes).first { $0.label == "Message" }!
+        let published = elements(nodes)
+        let screen = Screen(header: [:], pid: 7, nodes: nodes, elements: published, table: actionSpace(published),
+                            text: "", fingerprint: "")
+        let row = published.first { $0.label == "Row" }!
         let landing = { (path: String) in nodes.first { $0.path == path }! }
-        XCTAssertTrue(lands(landing("0.0"), on: field, in: nodes))
-        XCTAssertTrue(lands(landing("0.0.0"), on: field, in: nodes))
-        // The menu item lies inside the field's frame, but it is not the field.
-        XCTAssertFalse(lands(landing("0.1"), on: field, in: nodes))
-        // A container larger than the field is not the field either.
-        XCTAssertFalse(lands(landing("0"), on: field, in: nodes))
+        XCTAssertTrue(lands(landing("0.0"), on: row, in: screen))
+        XCTAssertTrue(lands(landing("0.0.0"), on: row, in: screen))
+        // A listed control inside the row is that control, not the row.
+        XCTAssertFalse(lands(landing("0.0.1"), on: row, in: screen))
+        // The menu item lies inside the row's frame, but it is not the row.
+        XCTAssertFalse(lands(landing("0.1"), on: row, in: screen))
+        // A container larger than the row is not the row either.
+        XCTAssertFalse(lands(landing("0"), on: row, in: screen))
+    }
+
+    func testAPasswordFieldIsSecureWhateverItsRole() {
+        let found = screen([["role": "AXTextField", "subrole": "AXSecureTextField", "AXValue": "Password (if enabled)",
+                             "AXUniqueId": "access-password", "frame": box(10, 10, 300, 20)]])
+        XCTAssertEqual(found.first?.secure, true)
+        XCTAssertEqual(found.first?.value, "")
     }
 
     func testOnlyListedAXeCommandsPassThrough() {

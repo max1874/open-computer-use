@@ -35,7 +35,7 @@ test('the simulator route runs only listed AXe commands on one resolved simulato
   assert.equal(simulator.match(/\["axe"\]/g).length, 1);
   assert.match(simulator, /guard !rest\.contains\("--udid"\)/);
   const calls = simulator.match(/try run\(\[[\s\S]*?capture:/g);
-  assert.equal(calls.length, 5);
+  assert.equal(calls.length, 6);
   for (const call of calls) assert.match(call, /"--udid", udid/, call);
 });
 
@@ -44,7 +44,7 @@ test('a simulated touch lands only on the element it was chosen for', async () =
   const act = simulator.slice(simulator.indexOf('func act('), simulator.indexOf('func settled('));
   const touch = act.indexOf('deliver(udid, at: point');
   for (const guard of ['screen.fingerprint.hasPrefix(positional[0])', 'try resolve(screen.table, choice)',
-                       'landing.pid == screen.pid', 'lands(landing, on: target, in: screen.nodes)',
+                       'landing.pid == screen.pid', 'lands(landing, on: target, in: screen)',
                        'let typing = textOperations.contains(action.operation) ? text : nil']) {
     assert.ok(act.indexOf(guard) >= 0 && act.indexOf(guard) < touch, guard);
   }
@@ -52,8 +52,10 @@ test('a simulated touch lands only on the element it was chosen for', async () =
   // After the tap has gone out, nothing in deliver may report not_delivered.
   const deliver = simulator.slice(simulator.indexOf('func deliver('), simulator.indexOf('func frontmost('));
   const afterTap = deliver.slice(deliver.indexOf('guard tap.status == 0'));
-  assert.doesNotMatch(afterTap, /return \.failure\(error\)|BridgeError\(message: [^)]*\)\)$/m);
-  assert.equal((afterTap.match(/delivery: \.uncertain/g) || []).length, 3);
+  assert.doesNotMatch(afterTap, /return \.failure\(error\)/);
+  const raised = afterTap.match(/BridgeError\(/g).length;
+  assert.ok(raised >= 3);
+  assert.equal((afterTap.match(/delivery: \.uncertain\)/g) || []).length, raised);
 });
 
 test('fallback input reaches only the shot window on top, then restores pointer and focus', async () => {

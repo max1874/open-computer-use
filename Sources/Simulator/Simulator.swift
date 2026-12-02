@@ -81,6 +81,8 @@ struct Node {
     var name: String
     let value: String
     let enabled: Bool
+    /// iOS reports a password field as a text field whose subrole says secure.
+    let secure: Bool
     let frame: CGRect
     let pid: Int
     var children: [Int] = []
@@ -125,6 +127,7 @@ func node(_ item: [String: Any], _ path: String) -> Node {
     let label = text("AXLabel")
     return Node(path: path, role: text("role"), identifier: text("AXUniqueId"), name: label.isEmpty ? text("title") : label,
                 value: text("AXValue"), enabled: item["enabled"] as? Bool ?? true,
+                secure: text("role") == "AXSecureTextField" || text("subrole") == "AXSecureTextField",
                 frame: CGRect(x: number("x"), y: number("y"), width: number("width"), height: number("height")),
                 pid: (item["pid"] as? NSNumber)?.intValue ?? 0)
 }
@@ -168,7 +171,7 @@ func elements(_ nodes: [Node]) -> [Element] {
     var out: [Element] = []
     for node in nodes {
         let visible = node.frame.width > 0 && node.frame.height > 0 && node.frame.intersects(screen)
-        let secure = node.role == "AXSecureTextField"
+        let secure = node.secure
         let operations = !visible || !node.enabled ? []
             : editable.contains(node.role) ? ["PASTE_TEXT"] : pressable.contains(node.role) ? ["PRESS"] : []
         guard !operations.isEmpty || (visible && node.role == "AXTextArea") else { continue }
@@ -240,8 +243,12 @@ func act(_ udid: String, device: String, _ arguments: [String]) throws -> Int32 
     guard action.op != "WAIT" else {
         usleep(150_000)
         emit(["operation": "WAIT", "label": "WAIT", "outcome": "waited", "delivery": "not_delivered"])
-        let after = try describe(udid, device: device)
-        show(after.header, after.table)
+        do {
+            let after = try describe(udid, device: device)
+            show(after.header, after.table)
+        } catch {
+            emit(["unobserved": (error as? BridgeError)?.message ?? "\(error)"])
+        }
         return 0
     }
     // The element's frame in the tree the fingerprint was just checked against.
@@ -249,13 +256,9 @@ func act(_ udid: String, device: String, _ arguments: [String]) throws -> Int32 
         return refuse("the target is not on this screen")
     }
     let typing = textOperations.contains(action.operation) ? text : nil
-    // A tap puts the cursor where it lands, so text would go into the middle of what is there.
-    if typing != nil, !target.value.isEmpty {
-        return refuse("\(action.label) already holds text, and a tap would put the cursor in the middle of it; nothing was sent")
-    }
     let point = CGPoint(x: target.frame.midX, y: target.frame.midY)
     let landing = try hit(udid, point)
-    guard let landing, landing.pid == screen.pid, lands(landing, on: target, in: screen.nodes) else {
+    guard let landing, landing.pid == screen.pid, lands(landing, on: target, in: screen) else {
         let found = landing.map { "\($0.role.dropFirst(2)) \(quote($0.name))" } ?? "nothing readable"
         _ = refuse("\(action.label) is covered at its centre by \(found); nothing was sent. Close what covers it first.")
         show(screen.header, screen.table)
@@ -268,12 +271,14 @@ func act(_ udid: String, device: String, _ arguments: [String]) throws -> Int32 
     }
     let after = Result { try settled(udid, device: device) }
     // Typed keys pass through autocorrection and autocapitalisation, so the field is read back.
+    // An empty field may report its placeholder as its value, so either reading counts.
     if case .success(var delivered) = result, let text = typing, !target.secure,
        case .success(let screen) = after, case let fields = screen.elements.filter({
            $0.role == target.role && $0.identifier == target.identifier && $0.label == target.label
        }), fields.count == 1, let field = fields.first {
-        delivered["verified"] = field.value == text
-        if field.value != text { delivered["detail"] = "\(target.label): the field reads \(quote(field.value)), not the text sent" }
+        let verified = field.value == text || field.value == target.value + text
+        delivered["verified"] = verified
+        if !verified { delivered["detail"] = "\(target.label): the field reads \(quote(field.value)), not the text sent" }
         result = .success(delivered)
     }
     let (line, code) = outcome(result)
@@ -285,16 +290,18 @@ func act(_ udid: String, device: String, _ arguments: [String]) throws -> Int32 
     return code
 }
 
-/// The touch lands on the chosen element, on something inside it, or on a wrapper with
-/// exactly its frame (a pop-up button around its own button), never on something else
-/// that happens to lie within its frame (an open menu over a large field).
-func lands(_ landing: Node, on target: Element, in nodes: [Node]) -> Bool {
+/// The touch lands on the chosen element, on something inside it that is not itself a
+/// listed control, or on a wrapper with exactly its frame (a pop-up button around its own
+/// button); never on something else that happens to lie within its frame (an open menu
+/// over a large field, a button inside a cell).
+func lands(_ landing: Node, on target: Element, in screen: Screen) -> Bool {
     func same(_ a: CGRect, _ b: CGRect) -> Bool {
         abs(a.minX - b.minX) < 0.5 && abs(a.minY - b.minY) < 0.5 && abs(a.width - b.width) < 0.5
             && abs(a.height - b.height) < 0.5
     }
-    return nodes.contains { node in
-        let inside = node.path == target.path || node.path.hasPrefix(target.path + ".")
+    let others = Set(screen.elements.map(\.path)).subtracting([target.path])
+    return screen.nodes.contains { node in
+        let inside = node.path == target.path || node.path.hasPrefix(target.path + ".") && !others.contains(node.path)
         let wrapper = target.path.hasPrefix(node.path + ".") && same(node.frame, target.frame)
         return (inside || wrapper) && node.role == landing.role && node.pid == landing.pid && same(node.frame, landing.frame)
     }
@@ -331,11 +338,16 @@ func deliver(_ udid: String, at point: CGPoint, typing text: String?) -> Result<
     guard let text else { return .success(["mechanism": "AXe tap"]) }
     usleep(300_000)  // the keyboard comes up before keys reach the field
     do {
+        // The tap left the cursor where it landed; Command-Down moves it to the end of the text.
+        let end = try run(["--output", "json", "key-combo", "--modifiers", "227", "--key", "81", "--udid", udid], capture: true)
+        guard end.status == 0 else {
+            return .failure(BridgeError(message: "AXe could not move the cursor after the tap: \(end.error)", delivery: .uncertain))
+        }
         let typed = try run(["--output", "json", "type", "--stdin", "--udid", udid], capture: true, input: text)
         guard typed.status == 0 else {
             return .failure(BridgeError(message: "AXe type failed after the tap: \(typed.error)", delivery: .uncertain))
         }
-        return .success(["mechanism": "AXe tap, then type"])
+        return .success(["mechanism": "AXe tap, then type at the end"])
     } catch {
         let message = (error as? BridgeError)?.message ?? "\(error)"
         return .failure(BridgeError(message: "the tap landed, then typing failed: \(message)", delivery: .uncertain))
@@ -390,8 +402,13 @@ func process(_ executable: String, _ arguments: [String], capture: Bool = true, 
         drained.signal()
     }
     if let input {
-        try stdin.fileHandleForWriting.write(contentsOf: Data(input.utf8))
-        try stdin.fileHandleForWriting.close()
+        do {
+            try stdin.fileHandleForWriting.write(contentsOf: Data(input.utf8))
+            try stdin.fileHandleForWriting.close()
+        } catch {
+            child.terminate()  // a half-fed `type` must not go on typing after this command
+            throw error
+        }
     }
     let data = capture ? output.fileHandleForReading.readDataToEndOfFile() : Data()
     drained.wait()
