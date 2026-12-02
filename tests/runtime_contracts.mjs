@@ -45,6 +45,15 @@ test('fallback input reaches only the shot window on top, then restores pointer 
                pointer.match(/emit\(try /g).length);
 });
 
+test('only an unread identifier can stand in for a present one', () => {
+  assert.match(source, /unreadIdentifier: unknown\.contains\(kAXIdentifierAttribute\)/);
+  const walk = source.slice(source.indexOf('func walk('), source.indexOf('// Offscreen and zero-size'));
+  assert.match(walk, /identity\.identifier\.isEmpty && attributeCache\?\[element\]\?\.unreadIdentifier == true/);
+  assert.match(walk, /if identifierUnread \{\s*unreadIDs/);
+  const match = source.slice(source.indexOf('func couldMatch('), source.indexOf('func runningApp('));
+  assert.match(match, /identity\.identifier\.isEmpty \|\| identity\.identifier == other\.identity\.identifier \|\| other\.identifierUnread/);
+});
+
 test('native row clicks cannot fall through to a physical pointer route', () => {
   const click = source.slice(source.indexOf('    case "CLICK":'), source.indexOf('    case "KEY_CHORD"'));
   assert.match(click, /guard let target = backgroundClickTarget/);

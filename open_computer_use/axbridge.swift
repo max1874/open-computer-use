@@ -52,6 +52,7 @@ struct NodeAttributes {
     var values: [String: Any]
     let unreadSubrole: Bool
     let unreadName: Bool
+    let unreadIdentifier: Bool
 }
 var attributeCache: [AXUIElement: NodeAttributes]?
 
@@ -84,7 +85,8 @@ func attr(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         attributeCache![element] = NodeAttributes(values: values,
             unreadSubrole: unknown.contains(kAXSubroleAttribute),
             unreadName: !hasTitle && (unknown.contains(kAXDescriptionAttribute)
-                || (unknown.contains(kAXTitleUIElementAttribute) && !hasDescription)))
+                || (unknown.contains(kAXTitleUIElementAttribute) && !hasDescription)),
+            unreadIdentifier: unknown.contains(kAXIdentifierAttribute))
     }
     if let value = attributeCache?[element]?.values[name] { return value as CFTypeRef }
     if attributeCache != nil, snapshotAttributes.contains(name) { return nil }
@@ -268,16 +270,20 @@ struct TargetIdentity: Hashable {
     let identifier: String
     let label: String
     var unnamedID: TargetIdentity { TargetIdentity(role: role, identifier: "", label: label) }
-    func couldMatch(_ other: TargetIdentity) -> Bool {
-        role == other.role && label == other.label
-            && (identifier.isEmpty || other.identifier.isEmpty || identifier == other.identifier)
-    }
 }
 
 struct ObservedTarget {
     let element: AXUIElement
     let surface: AXUIElement
     let identity: TargetIdentity
+    /// The identifier read failed, so "" may hide any identifier. An identifier the
+    /// app reports as absent is a fact: such a node is not the one carrying an ID.
+    let identifierUnread: Bool
+
+    func couldMatch(_ other: ObservedTarget) -> Bool {
+        identity.role == other.identity.role && identity.label == other.identity.label
+            && (identity.identifier.isEmpty || identity.identifier == other.identity.identifier || other.identifierUnread)
+    }
 }
 
 struct Observation {
@@ -641,7 +647,7 @@ final class Walker {
     var seen: Set<AXUIElement> = []
     var counts: [String: [TargetIdentity: Int]] = [:]
     var incomplete: Set<String> = []
-    var unknownIDs: [String: Set<TargetIdentity>] = [:]
+    var unreadIDs: [String: Set<TargetIdentity>] = [:]
     var unknownNames: [String: Set<String>] = [:]
 
     func truncate(_ path: String, _ reason: String, identity: Bool = false) {
@@ -674,12 +680,15 @@ final class Walker {
         let identity = TargetIdentity(role: role, identifier: string(element, kAXIdentifierAttribute), label: name)
         if attributeCache?[element]?.unreadName == true { unknownNames[scopePath, default: []].insert(role) }
         counts[scopePath, default: [:]][identity, default: 0] += 1
-        if identity.identifier.isEmpty {
-            unknownIDs[scopePath, default: []].insert(identity.unnamedID)
-        } else {
+        let identifierUnread = identity.identifier.isEmpty && attributeCache?[element]?.unreadIdentifier == true
+        if identifierUnread {
+            unreadIDs[scopePath, default: []].insert(identity.unnamedID)
+        } else if !identity.identifier.isEmpty {
             counts[scopePath, default: [:]][identity.unnamedID, default: 0] += 1
         }
-        if let scope { targets[path] = ObservedTarget(element: element, surface: scope, identity: identity) }
+        if let scope {
+            targets[path] = ObservedTarget(element: element, surface: scope, identity: identity, identifierUnread: identifierUnread)
+        }
         // Offscreen and zero-size elements do not fill the model's context.
         let visible = rect.width > 0 && rect.height > 0 && (depth == 0 || rect.intersects(bounds))
         if visible {
@@ -888,7 +897,7 @@ func snapshot(app query: String, windowIndex: Int?, includeMenus: Bool, limit: I
             walker.elements[i].identityProven = !walker.incomplete.contains(scope.path)
                 && !competingRoles[scope.path, default: []].contains(target.identity.role)
                 && walker.counts[scope.path]?[target.identity] == 1
-                && (target.identity.identifier.isEmpty || !walker.unknownIDs[scope.path, default: []].contains(target.identity.unnamedID))
+                && (target.identity.identifier.isEmpty || !walker.unreadIDs[scope.path, default: []].contains(target.identity.unnamedID))
         }
         walker.elements[i].subtreeTruncated = walker.truncations.contains {
             let cut = $0["path"] as? String ?? ""
@@ -946,7 +955,7 @@ func observedTarget(_ request: [String: Any], app: NSRunningApplication) throws 
     guard !(live.unprovenRoles[target.surface] ?? []).contains(target.identity.role) else {
         throw BridgeError(message: "stale: a competing target's name could not be read")
     }
-    let matches = live.targets.values.filter { CFEqual($0.surface, target.surface) && target.identity.couldMatch($0.identity) }
+    let matches = live.targets.values.filter { CFEqual($0.surface, target.surface) && target.couldMatch($0) }
     guard matches.count == 1, let match = matches.first,
         target.identity.identifier.isEmpty || target.identity.identifier == match.identity.identifier else {
         throw BridgeError(message: "stale: the target is missing or ambiguous")
