@@ -134,7 +134,7 @@ $ open-computer-use sim Ferry screenshot --output screen.png
 $ open-computer-use sim "iPhone Duo" hinge set closed
 ```
 
-The first argument is a booted simulator's name or UDID; a name two booted simulators share is refused. Passed-through commands are `describe-ui`, `displays`, `screenshot`, `tap`, `touch`, `swipe`, `drag`, `draw`, `gesture`, `type`, `key`, `key-sequence`, `key-combo`, `button`, `slider`, `hinge`, `rotate` or `batch` (see `axe help <command>`); coordinates are points. AXe's other commands (its own AI agent, remote serving, physical devices, shutdown) are not reachable here. Their output is AXe's JSON; `"didError": false` means the input was sent, not that the task is done: read the screen back. AXe is a separate install (`brew install cameroncooke/axe/axe`, GPL-3.0) that open-computer-use calls as a program.
+The first argument is a booted simulator's name or UDID; a name two booted simulators share is refused. One command at a time reads a simulator and one touches it; a second is refused at once rather than queued, so a script that runs away cannot pile up work on the Mac. Passed-through commands are `describe-ui`, `displays`, `screenshot`, `tap`, `touch`, `swipe`, `drag`, `draw`, `gesture`, `type`, `key`, `key-sequence`, `key-combo`, `button`, `slider`, `hinge`, `rotate` or `batch` (see `axe help <command>`); coordinates are points. AXe's other commands (its own AI agent, remote serving, physical devices, shutdown) are not reachable here. Their output is AXe's JSON; `"didError": false` means the input was sent, not that the task is done: read the screen back. AXe is a separate install (`brew install cameroncooke/axe/axe`, GPL-3.0) that open-computer-use calls as a program.
 
 ## Guarantees
 

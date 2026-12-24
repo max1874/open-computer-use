@@ -123,6 +123,12 @@ open-computer-use sim <device> key 41                         # HID keycode: esc
 open-computer-use sim <device> hinge set closed               # iPhone Duo: closed, 130, open
 ```
 
+Run the commands for one simulator one after another: while one reads its screen a
+second read is refused, and while one touches it a second touch is (a read may run
+beside a touch, to photograph a held drag). `refused` with "another command is
+reading" or "touching this simulator" sent nothing; let the other one finish, and
+if you did not start it, another session is using that simulator.
+
 Those taps are not checked against anything, so read a screenshot first and
 read the screen back after. Boot or shut down only a simulator this task owns.
 If AXe is missing, ask the user before installing it.
