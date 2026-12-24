@@ -185,12 +185,10 @@ final class Device {
                                         "type": type, "value": value] as CFDictionary, 1)?.takeRetainedValue() else {
             throw BridgeError(message: "could not encode the \(source) event")
         }
-        // The simulator drops this event while a touch connection is open and for over 0.1 s after
-        // it closes (Xcode 27.3).
-        if opened != nil {
-            opened = nil
-            usleep(500_000)
-        }
+        // The simulator drops this event while a touch connection is open and for up to 0.4 s after
+        // it closes, and the last touch may have come from another command (Xcode 27.3).
+        opened = nil
+        usleep(1_000_000)
         let name = "com.apple.coredevice.feature.remote.hid.vendordefined"
         let vendor = try service(name)
         vendor.tell(["messageType": "IndigoVendorDefinedEvent", "isBarrier": false, "featureIdentifier": name,
