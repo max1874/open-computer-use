@@ -111,7 +111,7 @@ The fallback is its own module (`Sources/Pointer`); the bridge module does not d
 
 ## iOS Simulator
 
-The app inside a simulator is iOS, not a Mac app. Device Hub mirrors part of its screen into the Mac accessibility tree, enough to read it and press Device Hub's own controls (device list, posture buttons), but not enough to drive it: pressing an iOS menu button opens the menu, and its items then ignore `AXPress`, as do mouse events posted to Device Hub. `sim` hands the simulator to [AXe](https://github.com/cameroncooke/AXe) instead, which injects touches and keys into the simulator itself. No Mac window, pointer or activation is involved, so this stays background work.
+The app inside a simulator is iOS, not a Mac app. Device Hub mirrors part of its screen into the Mac accessibility tree, enough to read it and press Device Hub's own controls (device list, posture buttons), but not enough to drive it: pressing an iOS menu button opens the menu, and its items then ignore `AXPress`, as do mouse events posted to Device Hub. `sim` speaks to the simulator itself instead, over the services Device Hub uses: it reads the simulated app's own accessibility tree and sends touches, keys and buttons into the simulator. No Mac window, pointer or activation is involved, so this stays background work, and it needs nothing installed beside Xcode.
 
 `sim <device> observe` and `sim <device> act` give the simulated screen the same table, fingerprint and outcome contract as a Mac window:
 
@@ -125,16 +125,35 @@ $ open-computer-use sim Ferry act 66f9dff61ddf PASTE_TEXT e4 --text 'Ferry 42'
 {"operation": "PASTE_TEXT", "label": "Message", "outcome": "delivered", "delivery": "delivered_verified", "verified": true, "took_focus": false, ...}
 ```
 
-The table comes from AXe's accessibility tree, on the same identity rules as a Mac window: an element that shares its role, name and identifier with another is listed but offers nothing. `PRESS` taps the centre of the element's frame in the tree the fingerprint was just checked against; `PASTE_TEXT` taps the field, moves the cursor to the end of its text (Command-Down) and types there, then reads the field back, so iOS autocorrection or capitalisation shows up as `verified: false` with what the field now reads. An empty field may report its placeholder as its value; the read-back accepts either the text alone or the old value followed by it. A password field is recognised by its subrole as well as its role, and its value is never shown or read back. AXe describes only the app's own tree, while a touch lands on whatever is on top, so before every touch `act` asks what lies at that point: if it belongs to another process (the photo picker, an alert) or to anything other than that element and what it contains (an open menu over the control, another button inside a cell), the touch is refused and nothing is sent. `observe` also says in the header when another process covers the app. Typing goes through the simulator's keyboard layout, so a character with no key on it fails.
+The table follows the same identity rules as a Mac window: an element that shares its role, name and identifier with another is listed but offers nothing. `PRESS` taps the centre of the element's frame in the tree the fingerprint was just checked against, or the switch at the end of a row that carries its label; `PASTE_TEXT` taps the field, moves the cursor to the end of its text (Command-Down) and types there, then reads the field back, so iOS autocorrection or capitalisation shows up as `verified: false` with what the field now reads. An empty field may report its placeholder as its value; the read-back accepts either the text alone or the old value followed by it. A password field is recognised by its subrole as well as its role, and its value is never shown or read back. The tree is only the app's own, while a touch lands on whatever is on top, so before every touch `act` asks what lies at that point: if it belongs to another process (the photo picker, an alert) or to anything other than that element and what it contains (an open menu over the control, another button inside a cell), the touch is refused and nothing is sent. `observe` also says in the header when another process covers the app. Typing presses the keys of a US keyboard, so a text with any other character in it is refused before the field is touched.
 
-Any other first word is one AXe command, passed through unchanged:
+Any other first word is one command from a closed list:
 
 ```console
 $ open-computer-use sim Ferry screenshot --output screen.png
 $ open-computer-use sim "iPhone Duo" hinge set closed
 ```
 
-The first argument is a booted simulator's name or UDID; a name two booted simulators share is refused. One command at a time reads a simulator and one touches it; a second is refused at once rather than queued, so a script that runs away cannot pile up work on the Mac. Passed-through commands are `describe-ui`, `displays`, `screenshot`, `tap`, `touch`, `swipe`, `drag`, `draw`, `gesture`, `type`, `key`, `key-sequence`, `key-combo`, `button`, `slider`, `hinge`, `rotate` or `batch` (see `axe help <command>`); coordinates are points. AXe's other commands (its own AI agent, remote serving, physical devices, shutdown) are not reachable here. Their output is AXe's JSON; `"didError": false` means the input was sent, not that the task is done: read the screen back. AXe is a separate install (`brew install cameroncooke/axe/axe`, GPL-3.0) that open-computer-use calls as a program.
+The first argument is a booted simulator's name or UDID; a name two booted simulators share is refused. One command at a time reads a simulator and one touches it; a second is refused at once rather than queued, so a script that runs away cannot pile up work on the Mac. Coordinates are points of the screen as it is held.
+
+| Command | Takes |
+| --- | --- |
+| `describe-ui` | `--minimal-keys`, `--point x,y` |
+| `displays` | nothing |
+| `screenshot` | `--output PATH` |
+| `tap` | `-x -y`, or one of `--id`, `--label`, `--value` with `--element-type`, `--wait-timeout`, `--poll-interval`; `--hold`, `--count 2`, `--touches 2` |
+| `touch` | `-x -y --down --up --delay S`: a finger held that long. It lifts when its command ends, so `--down` alone is refused; run what should see it held beside it |
+| `swipe`, `drag` | `--start-x --start-y --end-x --end-y --duration`; `swipe --delta`, `drag --steps --hold` |
+| `draw` | two or more `x,y`, `--duration`, `--close` |
+| `gesture` | `scroll-up`, `scroll-down`, `scroll-left`, `scroll-right`, `swipe-from-left-edge`, `swipe-from-right-edge`, `swipe-from-top-edge`, `swipe-from-bottom-edge`, `swipe-from-top-right-corner`, `pinch --scale`, `rotate --degrees` |
+| `type` | the text, `--stdin` or `--file PATH` |
+| `key`, `key-sequence`, `key-combo` | HID keycodes: `key 41`, `--keycodes 4,5 --delay`, `--modifiers 227 --key 4` |
+| `button` | `home`, `lock`, `side-button`, `siri`, `apple-pay` |
+| `slider` | `--id` or `--label`, and `--value 0-100` |
+| `hinge`, `rotate` | a folding iPhone only: `hinge read`, `hinge set closed`, `tabletop`, `open` or degrees; `rotate left` or `right` |
+| `batch` | `--step "tap --id Save" --step "sleep 0.5"` or `--stdin`; stops at the first failure unless `--continue-on-error` |
+
+Each prints `{"command", "data": {"result"}, "didError"}`. `"didError": false` means the input was sent, not that the task is done: read the screen back. An error carries a `message` and its `delivery`; after `delivery_uncertain`, read the screen before anything else. `slider` reads the value back and corrects its own drag. A swipe up from the bottom edge does not go home; `button home` does. The commands in the table and the shape of their results are those of [AXe](https://github.com/cameroncooke/AXe), which this route ran as a separate program until 2026-12-24; what is not in the table is gone.
 
 ## Guarantees
 
@@ -171,10 +190,10 @@ Acceptance is a real task in a real app: the requested result read back from the
 | --- | --- |
 | `Sources/Core` | The observed action table, choice resolution, delivery outcomes and printing, shared by every executor |
 | `Sources/Bridge` | Native observation, identity and guarded background execution on a Mac app |
-| `Sources/Simulator` | The same table and guarded touch for an app in an iOS Simulator, through AXe |
+| `Sources/Simulator` | The same table and guarded touch for an app in an iOS Simulator, over the services Device Hub uses |
 | `Sources/Pointer` | The visual fallback: window capture and guarded pointer and keyboard input that restore pointer and focus |
 | `Sources/open-computer-use` | The command line: `observe` / `act`, the visual-fallback commands and `sim` |
 
 The bridge depends only on Core, so the compiler keeps the pointer and the simulator out of its reach.
 
-The [design notes](docs/design.md) explain each boundary; [comparable projects](docs/comparison.md) covers how it differs from similar tools. Inspired by [browser-use/jev-ultrafast](https://github.com/browser-use/jev-ultrafast). MIT licensed; see [LICENSE](LICENSE).
+The [design notes](docs/design.md) explain each boundary; [comparable projects](docs/comparison.md) covers how it differs from similar tools. Inspired by [browser-use/jev-ultrafast](https://github.com/browser-use/jev-ultrafast). The simulator route is derived from AXe 2.0.4 and [idb](https://github.com/facebook/idb), both MIT. MIT licensed; see [LICENSE](LICENSE).

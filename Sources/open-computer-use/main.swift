@@ -8,7 +8,7 @@
 // operation through the background bridge, then prints the next observation:
 // the decision and the execution stay on one observed state. `screenshot`,
 // `click`, `scroll`, `drag` and `type` are the visual fallback for windows that
-// table cannot read. `sim` gives an iOS Simulator the same observe/act, through AXe.
+// table cannot read. `sim` gives an iOS Simulator the same observe/act.
 
 import Bridge
 import Core
@@ -35,8 +35,8 @@ let usage = """
                                               window for a moment, then puts both back
       sim <device> observe [--text]
       sim <device> act <fingerprint> <operation> [target] [--text T]
-      sim <device> <axe command> ...          iOS Simulator, in the background; AXe commands:
-                                              \(passthrough.joined(separator: ", "))
+      sim <device> <command> ...              iOS Simulator, in the background; commands:
+                                              \(commands.joined(separator: ", "))
 
     `--machine-wide` allows a change to the whole Mac (System Settings), only after the user said yes.
     """

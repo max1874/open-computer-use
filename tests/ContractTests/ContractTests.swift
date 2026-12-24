@@ -221,9 +221,25 @@ final class SimulatorContracts: XCTestCase {
         close(touching)
     }
 
-    func testOnlyListedAXeCommandsPassThrough() {
-        for outside in ["agent", "remote", "init", "serve", "shutdown", "list-devices", "device-port"] {
-            XCTAssertFalse(passthrough.contains(outside), outside)
+    func testOnlyListedSimulatorCommandsRun() {
+        for outside in ["agent", "remote", "init", "serve", "boot", "shutdown", "erase", "list-devices", "device-port"] {
+            XCTAssertFalse(commands.contains(outside), outside)
         }
+    }
+
+    func testALabelBesideASwitchMeansTheSwitchAtItsEnd() throws {
+        let nodes = flatten([["role": "AXGroup", "frame": box(0, 0, 400, 50), "children": [
+            ["role": "AXStaticText", "AXLabel": "Airplane", "frame": box(10, 10, 100, 20)],
+            ["role": "AXCheckBox", "subrole": "AXSwitch", "frame": box(10, 5, 380, 40)],
+        ]]])
+        let found = try XCTUnwrap(choose(nodes, by: "--label", "Airplane", type: nil))
+        XCTAssertTrue(found.toggles)
+        XCTAssertEqual(found.centre, CGPoint(x: 359, y: 25))
+        XCTAssertNil(try choose(nodes, by: "--label", "Bluetooth", type: nil))
+    }
+
+    func testTextThatCannotBeTypedWholeIsNotTypedAtAll() throws {
+        XCTAssertEqual(try typing("aB").count, 6)
+        XCTAssertThrowsError(try typing("caf\u{e9}"))
     }
 }

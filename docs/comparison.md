@@ -17,7 +17,7 @@ Read against source, not only README. Update an entry when its project or ours c
 | Focus | Headless is the default; `--headed` enables `screenshot` plus coordinate `mouse-click`, `hover` and `drag`, and `focus-window` and app activation exist as escape hatches | The bridge has no activation, pointer or screenshot path. Since 2026-12-01 a separate helper (`screenshot` / `click`) covers windows with no accessibility tree; it restores pointer and frontmost app and reports `took_focus` |
 | Acceptance | Same method in `tests/real-apps`; no measured score published | Same method, run by hand per change; the side-by-side run below |
 | Action space | Wide, one command per capability | `observe` / `act`; a new operation is measured against tasks that do not need it |
-| iOS Simulator | None | `sim` runs AXe against one booted simulator, in the background |
+| iOS Simulator | None | `sim` reads and touches one booted simulator directly, in the background |
 | Whole-Mac changes | No gate found | System Settings runs navigation only unless the caller passes `--machine-wide` |
 
 What to watch: the method is shared, so the comparison that matters is a measured one. If agent-desktop publishes task results with zero activations, our remaining distinctions are the System Settings gate, the iOS Simulator route, focus restoration after the visual fallback and the smaller action space. Background double-click, triple-click, hover and drag need `--headed` in agent-desktop and are absent here; neither project does them without activation.
