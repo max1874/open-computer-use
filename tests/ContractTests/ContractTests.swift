@@ -235,6 +235,7 @@ final class SimulatorContracts: XCTestCase {
         let found = try XCTUnwrap(choose(nodes, by: "--label", "Airplane", type: nil))
         XCTAssertTrue(found.toggles)
         XCTAssertEqual(found.centre, CGPoint(x: 359, y: 25))
+        XCTAssertNil(try choose(nodes, by: "--label", "Bluetooth", type: nil))
     }
 
     func testTextThatCannotBeTypedWholeIsNotTypedAtAll() throws {

@@ -26,9 +26,11 @@ func run(_ command: String, _ arguments: [String], on device: Device) -> Int32 {
 
 private func perform(_ command: String, _ arguments: [String], on device: Device) throws -> Any {
     let done = ["outcome": "completed"]
+    /// Points belong to the display as it was when the command chose them.
+    lazy var display = Result { try device.screen().active }
     func play(_ steps: [Step], _ options: Options) throws -> Any {
-        try device.hand.get().play([.wait(options.number("--pre-delay", 0...10, or: 0))] + steps
-                                   + [.wait(options.number("--post-delay", 0...10, or: 0))])
+        try device.hand().play([.wait(options.number("--pre-delay", 0...10, or: 0))] + steps
+                                   + [.wait(options.number("--post-delay", 0...10, or: 0))], on: display.get())
         return done
     }
     let pauses = ["--pre-delay", "--post-delay"]
@@ -64,10 +66,10 @@ private func perform(_ command: String, _ arguments: [String], on device: Device
 
     case "tap":
         let options = try Options(arguments, values: ["-x", "-y", "--hold", "--count", "--touches", "--tap-style"] + finding + pauses)
+        _ = display  // before looking for the element
         let found = options.has("-x") || options.has("-y") ? nil : try find(options, on: device)
         let point = try found?.centre ?? options.point("-x", "-y")
-        let toggles = try options.has("--hold") || found?.toggles ?? Reader(device).toggles(at: point)
-        let hold = try options.number("--hold", 0.01...10, or: contact(toggles || options["--tap-style"] == "physical"))
+        let hold = try options.number("--hold", 0.01...10, or: options["--tap-style"] == "physical" ? 0.25 : 0.1)
         let two = try options.number("--touches", 1...2, or: 1) == 2
         let points = two ? [CGPoint(x: point.x - 20, y: point.y), CGPoint(x: point.x + 20, y: point.y)] : [point]
         let tap: [Step] = [.touch(points, down: true), .wait(hold), .touch(points, down: false)]
@@ -106,7 +108,7 @@ private func perform(_ command: String, _ arguments: [String], on device: Device
     case "gesture":
         let options = try Options(arguments, values: ["-x", "-y", "--radius", "--scale", "--degrees", "--edge-inset",
                                                       "--distance", "--duration", "--delta"] + pauses, words: 1...1)
-        return try play(try gesture(options.words[0], options, on: device.hand.get().display.size), options)
+        return try play(try gesture(options.words[0], options, on: display.get().size), options)
 
     case "type":
         let options = try Options(arguments, values: ["--file"], flags: ["--stdin"], words: 0...1)
@@ -148,17 +150,36 @@ private func perform(_ command: String, _ arguments: [String], on device: Device
     case "slider":
         let options = try Options(arguments, values: finding)
         let wanted = try options.number("--value", 0...100)
+        _ = display  // before looking for the element
         let node = try find(options, by: ["--id", "--label"], on: device)
-        let percent = { (node: Node) in Double(node.value.filter { $0.isNumber || $0 == "." }).map { node.value.contains("%") || $0 > 1 ? $0 : $0 * 100 } }
-        guard node.role == "AXSlider", let now = percent(node) else { throw BridgeError(message: "\(node.name) is not a slider with a value in percent") }
+        let percent = { (node: Node) in
+            Double(node.value.replacingOccurrences(of: ",", with: ".").filter { $0.isNumber || $0 == "." })
+                .map { node.value.contains("%") || $0 > 1 ? $0 : $0 * 100 }
+        }
+        guard node.role == "AXSlider", node.frame.width > node.frame.height, var now = percent(node) else {
+            throw BridgeError(message: "\(node.name) is not a horizontal slider with a value in percent")
+        }
         // The thumb's centre stays half a thumb inside either end.
         let inset = min(node.frame.height / 2, 14), run = node.frame.width - 2 * inset
         let at = { CGPoint(x: node.frame.minX + inset + run * $0 / 100, y: node.frame.midY) }
-        _ = try play(stroke([at(now), at(wanted)], taking: 0.6, moves: 60, hold: 0.2), options)
-        return ["outcome": "completed", "value": (try? find(options, by: ["--id", "--label"], on: device).value) ?? ""]
+        // How far the thumb goes for a given drag differs between sliders, so each drag corrects the last.
+        var gain = 1.0, value = node.value
+        for _ in 0..<3 where abs(now - wanted) > 1 {
+            let aim = min(max(now + (wanted - now) / gain, 0), 100)
+            _ = try play(stroke([at(now), at(aim)], taking: 0.4, moves: 30, hold: 0.2), options)
+            let after = try sent { try find(options, by: ["--id", "--label"], on: device) }
+            value = after.value
+            guard let reached = percent(after) else { break }
+            gain = min(max((reached - now) / (aim - now), 0.5), 2)
+            now = reached
+        }
+        guard abs(now - wanted) <= 5 else {
+            throw BridgeError(message: "the slider was dragged and reads \(value)", delivery: .uncertain)
+        }
+        return ["outcome": "completed", "value": value]
 
     case "hinge":
-        let options = try Options(arguments, values: ["--tolerance", "--timeout"], flags: ["--no-wait"], words: 1...2)
+        let options = try Options(arguments, values: ["--tolerance", "--timeout"], words: 1...2)
         let before = try hinge(of: device)
         guard options.words[0] == "set", options.words.count == 2 else {
             guard options.words[0] == "read" else { throw BridgeError(message: "use hinge read, or hinge set <0-180|closed|tabletop|open>") }
@@ -167,8 +188,8 @@ private func perform(_ command: String, _ arguments: [String], on device: Device
         guard let degrees = ["closed": 0, "tabletop": 90, "open": 180][options.words[1]] ?? Double(options.words[1]), (0...180).contains(degrees) else {
             throw BridgeError(message: "\(options.words[1]) is not an angle; use 0 to 180, closed, tabletop or open")
         }
-        let active = try fold(device, to: degrees, within: options.number("--tolerance", 0...1, or: 0.5), by: options.number("--timeout", 0.5...15, or: 8))
-        return ["udid": device.udid, "previousDegrees": before, "hinge": posture(try device.hinge()),
+        let (now, active) = try fold(device, to: degrees, within: options.number("--tolerance", 0...1, or: 0.5), by: options.number("--timeout", 0.5...15, or: 8))
+        return ["udid": device.udid, "previousDegrees": before, "hinge": posture(now),
                 "activeScreen": active.report(folds: true, active: true)] as [String: Any]
 
     case "rotate":
@@ -191,9 +212,9 @@ private func perform(_ command: String, _ arguments: [String], on device: Device
         for (index, step) in steps.enumerated() {
             do {
                 if step[0] == "sleep" { usleep(UInt32(try Options(["-s"] + step.dropFirst(), values: ["-s"]).number("-s", 0...60) * 1_000_000)); continue }
-                let waiting = ["--wait-timeout", "--poll-interval"].flatMap { name in options[name].map { [name, $0] } ?? [] }
-                let selects = step[0] == "tap" && !step.contains("-x") && !step.contains("--wait-timeout")
-                _ = try perform(step[0], step.dropFirst() + (selects ? waiting : []), on: device)
+                // Ahead of the step's own options, so those win.
+                let waiting = step[0] != "tap" ? [] : ["--wait-timeout", "--poll-interval"].flatMap { name in options[name].map { [name, $0] } ?? [] }
+                _ = try perform(step[0], waiting + step.dropFirst(), on: device)
             } catch {
                 let error = error as? BridgeError ?? BridgeError(message: "\(error)")
                 failures.append("step \(index + 1) (\(step[0])): \(error.message)")
@@ -262,8 +283,8 @@ struct Options {
 
 /// "x,y"
 private func pair(_ text: String) throws -> CGPoint {
-    let parts = text.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
-    guard parts.count == 2 else { throw BridgeError(message: "\(text) is not a point; write x,y") }
+    let parts = text.split(separator: ",", omittingEmptySubsequences: false).map { Double($0.trimmingCharacters(in: .whitespaces)) ?? .nan }
+    guard parts.count == 2, parts.allSatisfy(\.isFinite) else { throw BridgeError(message: "\(text) is not a point; write x,y") }
     return CGPoint(x: parts[0], y: parts[1])
 }
 
@@ -343,10 +364,6 @@ func choose(_ nodes: [Node], by name: String, _ value: String, type: String?) th
 }
 
 // MARK: - Strokes
-
-/// How long a tap stays down. A switch in a scrolling page misses
-/// touches under 0.15 s; some list rows miss those over 0.05 s (both iOS 27.0).
-func contact(_ toggles: Bool) -> TimeInterval { toggles ? 0.25 : 0.05 }
 
 /// Fingers down, moved along `at` (0 to 1) and lifted.
 private func motion(_ moves: Int, taking duration: Double, at: (Double) -> [CGPoint]) -> [Step] {
@@ -457,13 +474,24 @@ private func hinge(of device: Device) throws -> Double {
 }
 
 /// Move the hinge, wait until it is there, then until the displays have followed.
-private func fold(_ device: Device, to degrees: Double, within tolerance: Double, by limit: Double) throws -> Display {
+private func fold(_ device: Device, to degrees: Double, within tolerance: Double, by limit: Double) throws -> (degrees: Double, active: Display) {
     try device.control("hinge-slider-control", type: "range", value: degrees)
-    let deadline = uptime() + limit
-    while abs(try device.hinge() - degrees) > tolerance {
-        guard uptime() < deadline else { throw BridgeError(message: "the hinge did not reach \(degrees) degrees", delivery: .uncertain) }
+    return try sent {
+        let deadline = uptime() + limit
+        var now = try device.hinge()
+        while abs(now - degrees) > tolerance {
+            guard uptime() < deadline else { throw BridgeError(message: "the hinge did not reach \(degrees) degrees") }
+            now = try device.hinge()
+        }
+        return (now, try steady(device, by: uptime() + limit) { _ in true })
     }
-    return try steady(device, by: uptime() + limit) { _ in true }
+}
+
+/// What fails after input has gone out cannot say that nothing was sent.
+private func sent<T>(_ read: () throws -> T) throws -> T {
+    do { return try read() } catch {
+        throw BridgeError(message: "the input was sent; then \((error as? BridgeError)?.message ?? "\(error)")", delivery: .uncertain)
+    }
 }
 
 /// Turn the device a quarter, as Device Hub's own control does, and wait until iOS has turned.
@@ -476,7 +504,7 @@ private func rotate(_ device: Device, right: Bool, by limit: Double) throws -> (
     let wanted = turns[(now + (right ? 1 : turns.count - 1)) % turns.count]
     let held = [0: "portrait", 90: "landscape-right", 180: "pud", 270: "landscape-left"][(wanted + (inner ? 270 : 0)) % 360]!
     try device.control("orientation-picker-control", type: "enum", value: held)
-    return (before, try steady(device, by: uptime() + limit) { $0.id == before.id && $0.rotation == wanted })
+    return (before, try sent { try steady(device, by: uptime() + limit) { $0.id == before.id && $0.rotation == wanted } })
 }
 
 /// The active display once it is the wanted one and has stayed the same for half a second.
@@ -488,7 +516,7 @@ private func steady(_ device: Device, by deadline: TimeInterval, _ wanted: (Disp
         if wanted(now), uptime() - since > 0.5 { return now }
         usleep(100_000)
     }
-    throw BridgeError(message: "the request was sent and the screen did not follow; the app in front may not support that orientation", delivery: .uncertain)
+    throw BridgeError(message: "the screen did not follow within the time given; the app in front may not support that orientation")
 }
 
 extension Display {

@@ -161,7 +161,7 @@ func node(_ item: [String: Any], _ path: String) -> Node {
 /// own; a system sheet in another process (the photo picker, an alert) can cover
 /// it without appearing there, and an open menu covers what lies beneath it.
 func hit(_ device: Device, _ point: CGPoint) throws -> Node? {
-    try Reader(device).hit(point, Field.table).map { node($0, "") }
+    try Reader(device).hit(point, Field.table, deep: false).map { node($0, "") }
 }
 
 /// A control with no name is named by the first named thing inside it, as a
@@ -276,6 +276,7 @@ func act(_ device: Device, named name: String, _ arguments: [String]) throws -> 
         return refuse("the target is not on this screen")
     }
     let typing = textOperations.contains(action.operation) ? text : nil
+    let display = try device.screen().active
     let landing = try hit(device, node.centre)
     guard let landing, landing.pid == screen.pid, lands(landing, on: target, in: screen) else {
         let found = landing.map { "\($0.role.dropFirst(2)) \(quote($0.name))" } ?? "nothing readable"
@@ -284,7 +285,7 @@ func act(_ device: Device, named name: String, _ arguments: [String]) throws -> 
         return 1
     }
     let before = frontmost()
-    var result = deliver(device, to: node, typing: typing).map {
+    var result = deliver(device, to: node, on: display, typing: typing).map {
         $0.merging(["detail": target.label.isEmpty ? target.role : target.label,
                     "took_focus": tookFocus(before, frontmost())]) { _, new in new }
     }
@@ -310,7 +311,7 @@ func act(_ device: Device, named name: String, _ arguments: [String]) throws -> 
 }
 
 /// The touch lands on the chosen element, on something inside it that is not itself a
-/// listed control (a labelled switch holds the bare one), or on a wrapper with exactly its frame (a pop-up button around its own
+/// listed control (a labelled switch may hold a bare one), or on a wrapper with exactly its frame (a pop-up button around its own
 /// button); never on something else that happens to lie within its frame (an open menu
 /// over a large field, a button inside a cell).
 func lands(_ landing: Node, on target: Element, in screen: Screen) -> Bool {
@@ -318,8 +319,9 @@ func lands(_ landing: Node, on target: Element, in screen: Screen) -> Bool {
         abs(a.minX - b.minX) < 0.5 && abs(a.minY - b.minY) < 0.5 && abs(a.width - b.width) < 0.5
             && abs(a.height - b.height) < 0.5
     }
-    let toggles = Set(screen.nodes.filter(\.toggles).map(\.path))
-    let others = Set(screen.elements.map(\.path)).subtracting([target.path]).subtracting(toggles.contains(target.path) ? toggles : [])
+    let toggles = screen.nodes.filter(\.toggles)
+    let bare = toggles.contains { $0.path == target.path } ? toggles.filter { ["", target.label].contains($0.name) }.map(\.path) : []
+    let others = Set(screen.elements.map(\.path)).subtracting([target.path] + bare)
     return screen.nodes.contains { node in
         let inside = node.path == target.path || node.path.hasPrefix(target.path + ".") && !others.contains(node.path)
         let wrapper = target.path.hasPrefix(node.path + ".") && same(node.frame, target.frame)
@@ -341,16 +343,16 @@ func settled(_ device: Device, named name: String) throws -> Screen {
 
 /// Tap the element and, for text, type it into the field the tap focused. The text is checked
 /// before the tap; once that has gone out, the hand reports any failure as uncertain.
-func deliver(_ device: Device, to node: Node, typing text: String?) -> Result<[String: Any], BridgeError> {
+func deliver(_ device: Device, to node: Node, on display: Display, typing text: String?) -> Result<[String: Any], BridgeError> {
     do {
         let keys = try text.map(typing)
-        var steps: [Step] = [.touch([node.centre], down: true), .wait(contact(node.toggles)), .touch([node.centre], down: false)]
+        var steps: [Step] = [.touch([node.centre], down: true), .wait(0.1), .touch([node.centre], down: false)]
         if let keys {
             // The keyboard comes up before keys reach the field. The tap left the cursor where it
             // landed; Command-Down moves it to the end of the text.
             steps += [.wait(0.3), .key(227, down: true), .key(81, down: true), .key(81, down: false), .key(227, down: false)] + keys
         }
-        try device.hand.get().play(steps)
+        try device.hand().play(steps, on: display)
         return .success(["mechanism": keys == nil ? "tap" : "tap, then type at the end"])
     } catch {
         return .failure(error as? BridgeError ?? BridgeError(message: "\(error)"))
@@ -378,6 +380,9 @@ func process(_ executable: String, _ arguments: [String]) throws -> (status: Int
     child.standardOutput = FileHandle.nullDevice
     child.standardError = error
     try child.run()
+    let limit = DispatchWorkItem { child.terminate() }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 30, execute: limit)
+    defer { limit.cancel() }
     let message = String(decoding: error.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
     child.waitUntilExit()
     return (child.terminationStatus, message.trimmingCharacters(in: .whitespacesAndNewlines))

@@ -27,17 +27,32 @@ import XPC
 }
 @objc private protocol SimSet { var devices: [AnyObject] { get } }
 
+@objc private protocol AutomationProvider {
+    @objc(connectionProviderForSimDevice:) static func provider(for device: AnyObject) -> AnyObject?
+}
+@objc private protocol AutomationSession {
+    @objc(requestSessionWithDaemonConnectionProvider:completion:)
+    static func request(_ provider: AnyObject, completion: @escaping (AnyObject?, NSError?) -> Void)
+    @objc(enableAutomationModeWithError:) func enable() throws
+    @objc(loadAccessibilityWithTimeout:reply:) func load(_ timeout: Double, reply: @escaping (Bool, NSError?) -> Void)
+    func invalidate()
+}
+
 final class Device {
     private let device: SimDevice
     let udid: String
     let name: String
-    /// Opened by the first touch or key and kept for the whole command.
-    private(set) lazy var hand = Result { try Hand(self) }
+    private var opened: Hand?
 
     private init(_ device: SimDevice) {
         self.device = device
         (udid, name) = (device.udid.uuidString, device.name)
     }
+
+    /// The selected Xcode's developer directory.
+    private static let xcode = ProcessInfo.processInfo.environment["DEVELOPER_DIR"]
+        ?? (try? FileManager.default.destinationOfSymbolicLink(atPath: "/var/db/xcode_select_link"))
+        ?? "/Applications/Xcode.app/Contents/Developer"
 
     /// Every booted simulator of the selected Xcode.
     static func booted() throws -> [Device] {
@@ -45,11 +60,8 @@ final class Device {
               let type: AnyClass = NSClassFromString("SimServiceContext") else {
             throw BridgeError(message: "CoreSimulator is not on this Mac; install Xcode")
         }
-        let selected = ProcessInfo.processInfo.environment["DEVELOPER_DIR"]
-            ?? (try? FileManager.default.destinationOfSymbolicLink(atPath: "/var/db/xcode_select_link"))
-            ?? "/Applications/Xcode.app/Contents/Developer"
         var error: NSError?
-        guard let context = unsafeBitCast(type, to: SimContext.Type.self).shared(selected, error: &error),
+        guard let context = unsafeBitCast(type, to: SimContext.Type.self).shared(xcode, error: &error),
               let set = unsafeBitCast(context, to: SimContext.self).devices(&error) else {
             throw BridgeError(message: "could not list simulators: \(error?.localizedDescription ?? "no answer")")
         }
@@ -57,8 +69,44 @@ final class Device {
             .filter { $0.state == 3 }.map(Device.init)
     }
 
+    /// Opened by the first touch or key and kept while the command goes on touching.
+    func hand() throws -> Hand {
+        if let opened { return opened }
+        let hand = try Hand(self)
+        opened = hand
+        return hand
+    }
+
     func accessibility(_ request: AnyObject, queue: DispatchQueue, reply: @escaping (AnyObject?) -> Void) {
         device.send(request, queue: queue, handler: reply)
+    }
+
+    /// From iOS 27 an app can keep its accessibility to itself until a UI test asks for it. Ask as
+    /// Xcode does: open an automation session, load accessibility, and close the session again.
+    func loadAccessibility() throws {
+        for name in ["XCTDaemonControl", "XCUIAutomation"] {
+            guard dlopen("\(Self.xcode)/../SharedFrameworks/\(name).framework/\(name)", RTLD_NOW) != nil else {
+                throw BridgeError(message: "Xcode's \(name) could not be loaded: \(String(cString: dlerror()))")
+            }
+        }
+        guard let providers: AnyClass = NSClassFromString("XCUIDeviceRemoteDaemonConnectionProvider"),
+              let sessions: AnyClass = NSClassFromString("XCUIDeviceRemoteAutomationSession"),
+              let provider = unsafeBitCast(providers, to: AutomationProvider.Type.self).provider(for: device) else {
+            throw BridgeError(message: "this Xcode offers no automation session for simulators")
+        }
+        let opened = Answer<(AnyObject?, NSError?)>(), loaded = Answer<(Bool, NSError?)>()
+        unsafeBitCast(sessions, to: AutomationSession.Type.self).request(provider) { opened.give(($0, $1)) }
+        let answer = opened.wait(5)
+        guard let object = answer?.0 else {
+            throw BridgeError(message: "the simulator opened no automation session: \(answer?.1?.localizedDescription ?? "no answer")")
+        }
+        let session = unsafeBitCast(object, to: AutomationSession.self)
+        defer { session.invalidate() }
+        try session.enable()
+        session.load(5) { loaded.give(($0, $1)) }
+        guard loaded.wait(5)?.0 == true else {
+            throw BridgeError(message: "the simulator did not load accessibility")
+        }
     }
 
     func service(_ name: String, event: @escaping (xpc_object_t) -> Void = { _ in }) throws -> Service {
@@ -136,6 +184,12 @@ final class Device {
         guard let data = IOCFSerialize(["provider": "com.apple.Virtualization.VirtualMachines", "source": source,
                                         "type": type, "value": value] as CFDictionary, 1)?.takeRetainedValue() else {
             throw BridgeError(message: "could not encode the \(source) event")
+        }
+        // The simulator drops this event while a touch connection is open and for over 0.1 s after
+        // it closes (Xcode 27.3).
+        if opened != nil {
+            opened = nil
+            usleep(500_000)
         }
         let name = "com.apple.coredevice.feature.remote.hid.vendordefined"
         let vendor = try service(name)
@@ -240,33 +294,42 @@ enum Step {
 
 final class Hand {
     private static let digitizer = "com.apple.coredevice.feature.remote.hid.digitizer"
-    let display: Display
+    private let device: Device
     private let service: Service
+    /// iOS cancels a touch that is down within the first 0.1 s of a new connection (27.0): the app
+    /// sees nothing, and the command would report success.
+    private let ready: TimeInterval
     private var touching: [CGPoint]?
     private var keys: [Int] = [], buttons: [Int] = []
 
     fileprivate init(_ device: Device) throws {
-        display = try device.screen().active
+        self.device = device
         service = try device.service(Self.digitizer)
         _ = try service.ask(["isBarrier": true], within: 10)
+        ready = uptime() + 0.3
     }
 
-    /// Check every point first, then send the steps in time. A step that fails is never sent
-    /// again; what is held at that moment is let go.
-    func play(_ steps: [Step]) throws {
+    /// Check every point first, then send the steps in time. Points chosen on a display that has
+    /// since folded or turned are refused. A step that fails is never sent again; what is held at
+    /// that moment is let go.
+    func play(_ steps: [Step], on display: Display) throws {
+        let now = try device.screen().active
+        guard now.id == display.id, now.rotation == display.rotation else {
+            throw BridgeError(message: "the phone was folded or turned meanwhile; nothing was sent")
+        }
         for case .touch(let points, _) in steps { for point in points { _ = try display.panel(point) } }
-        var due = uptime()
+        var due = max(uptime(), ready)
         do {
             for step in steps {
                 if case .wait(let seconds) = step { due += seconds; continue }
                 let early = due - uptime()
                 if early > 0 { usleep(UInt32(early * 1_000_000)) }
-                try send(step)
+                try send(step, on: display)
             }
             let rest = due - uptime()
             if rest > 0 { usleep(UInt32(rest * 1_000_000)) }
         } catch {
-            for step in held { try? send(step) }
+            for step in held { try? send(step, on: display) }
             service.drain()
             throw BridgeError(message: "the simulator stopped answering during the input; it may have arrived in part: "
                               + "\((error as? BridgeError)?.message ?? "\(error)")", delivery: .uncertain)
@@ -279,7 +342,7 @@ final class Hand {
             + buttons.map { .button($0, down: false) }
     }
 
-    private func send(_ step: Step) throws {
+    private func send(_ step: Step, on display: Display) throws {
         let type: String, payload: [String: Any]
         switch step {
         case .touch(let points, let down):

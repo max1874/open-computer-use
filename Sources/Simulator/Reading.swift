@@ -35,8 +35,8 @@ final class Reader: NSObject {
     private let empty: () -> AnyObject
     private let token = UUID().uuidString
     private let queue = DispatchQueue(label: "open-computer-use.accessibility")
-    /// Past this every further question is answered empty, so a hung app cannot hold the command.
-    private var deadline = 0.0
+    /// Past the deadline every further question is answered empty, so a hung app cannot hold the command.
+    private var deadline = 0.0, missed = false
 
     init(_ device: Device) throws {
         guard dlopen("/System/Library/PrivateFrameworks/AccessibilityPlatformTranslation.framework/AccessibilityPlatformTranslation", RTLD_NOW) != nil,
@@ -51,56 +51,71 @@ final class Reader: NSObject {
         translator.setDelegate(self)
     }
 
-    /// The whole tree of the app in front. A simulator that has just started, or an app that is
-    /// just opening, answers with nothing or an empty application for a moment.
+    /// The whole tree of the app in front.
     func tree(_ fields: Set<Field> = Set(Field.allCases)) throws -> [String: Any] {
-        let display = try device.screen().active
-        let limit = uptime() + 10
-        var last: [String: Any]?
-        repeat {
-            deadline = uptime() + 45
-            if let root = translator.frontmost(display.id, token: token).flatMap(element) {
-                let tree = describe(root, fields)
-                guard uptime() < deadline else { throw BridgeError(message: "the app did not finish answering within 45 s") }
-                if !((tree["children"] as? [Any]) ?? []).isEmpty { return tree }
-                last = tree
-            }
-            usleep(250_000)
-        } while uptime() < limit
-        guard let last else { throw BridgeError(message: "the app in front has not published an accessibility tree") }
-        return last
+        guard let root = try awake(on: device.screen().active, within: 10) else {
+            throw BridgeError(message: "the app in front has not published an accessibility tree")
+        }
+        return try answered(within: 45) { describe(root, fields) }
     }
 
-    /// What is at a point of the screen as held, whichever process it belongs to. The first
-    /// answers after an app opens can be a blank element.
-    func hit(_ point: CGPoint, _ fields: Set<Field> = Set(Field.allCases), tries: Int = 5) throws -> [String: Any]? {
+    /// What is at a point of the screen as held, whichever process it belongs to; `deep` adds what
+    /// it contains. The first answers after an app opens can be a blank element.
+    func hit(_ point: CGPoint, _ fields: Set<Field> = Set(Field.allCases), deep: Bool = true) throws -> [String: Any]? {
         let display = try device.screen().active
         let panel = try display.panel(point)
         let native = CGPoint(x: panel.x * display.pixels.width / display.scale, y: panel.y * display.pixels.height / display.scale)
         var found: [String: Any]?
-        for attempt in 0..<tries {
-            deadline = uptime() + 10
-            found = translator.object(at: native, display: display.id, token: token).flatMap(element).map { describe($0, fields) }
-            let blank = found.map { found in
-                (found["children"] as? [Any] ?? []).isEmpty
-                    && !["AXLabel", "AXUniqueId", "AXValue", "title", "help"].contains { (found[$0] as? String)?.isEmpty == false }
-            } ?? true
-            if !blank { return found }
-            if attempt < tries - 1 { usleep(50_000 << attempt) }
+        for attempt in 0...5 {
+            if attempt == 1 { _ = try awake(on: display, within: 3) }
+            if attempt > 1 { usleep(12_500 << attempt) }
+            found = try answered(within: 10) {
+                translator.object(at: native, display: display.id, token: token).flatMap(element).map { describe($0, fields, deep: deep) }
+            }
+            if let found, !blank(found) { return found }
         }
         return found
     }
 
-    func toggles(at point: CGPoint) throws -> Bool {
-        try hit(point, [.subrole], tries: 1)?["subrole"] as? String == "AXSwitch"
+    private func blank(_ found: [String: Any]) -> Bool {
+        (found["children"] as? [Any] ?? []).isEmpty
+            && !["AXLabel", "AXUniqueId", "AXValue", "title", "help", "subrole"].contains { (found[$0] as? String)?.isEmpty == false }
     }
+
+    /// The app in front, once it answers with something inside it. One that has just opened, or a
+    /// simulator that has just started, is empty for a moment; from iOS 27 an app can stay empty
+    /// until accessibility is loaded for it. An app that never has anything is returned as it is.
+    private func awake(on display: Display, within limit: TimeInterval) throws -> AnyObject? {
+        let end = uptime() + limit
+        var asked = false
+        while true {
+            let (root, filled) = try answered(within: 10) { () -> (AnyObject?, Bool) in
+                let root = translator.frontmost(display.id, token: token).flatMap(element)
+                return (root, root.map { !children(unsafeBitCast($0, to: PlatformElement.self).attributes(["AXChildren"])).isEmpty } ?? false)
+            }
+            if filled || uptime() > end { return root }
+            if asked { usleep(250_000) } else { try device.loadAccessibility() }
+            asked = true
+        }
+    }
+
+    /// Run one reading. A question the app did not answer in time fails it: what is missing could
+    /// be the second button with the same name.
+    private func answered<T>(within limit: TimeInterval, _ read: () -> T) throws -> T {
+        (deadline, missed) = (uptime() + limit, false)
+        let result = read()
+        guard !missed else { throw BridgeError(message: "the app in front did not answer in time") }
+        return result
+    }
+
+    private func children(_ read: [String: Any]?) -> [AnyObject] { read?["AXChildren"] as? [AnyObject] ?? [] }
 
     private func element(_ translation: AnyObject) -> AnyObject? {
         unsafeBitCast(translation, to: Translation.self).setToken(token)
         return translator.element(translation)
     }
 
-    private func describe(_ object: AnyObject, _ fields: Set<Field>) -> [String: Any] {
+    private func describe(_ object: AnyObject, _ fields: Set<Field>, deep: Bool = true) -> [String: Any] {
         let element = unsafeBitCast(object, to: PlatformElement.self)
         let translation = element.translation.map { unsafeBitCast($0, to: Translation.self) }
         translation?.setToken(token)
@@ -123,7 +138,7 @@ final class Reader: NSObject {
                 out[field.rawValue] = plain(read[field.attribute!])
             }
         }
-        out["children"] = (read["AXChildren"] as? [AnyObject] ?? []).map { describe($0, fields) }
+        out["children"] = deep ? children(read).map { describe($0, fields) } : []
         return out
     }
 
@@ -138,12 +153,17 @@ final class Reader: NSObject {
     @objc(accessibilityTranslationDelegateBridgeCallbackWithToken:)
     func callback(_ token: String) -> @convention(block) (AnyObject) -> AnyObject? {
         { [self] request in
-            guard uptime() < deadline else { return empty() }
+            guard uptime() < deadline else {
+                missed = true
+                return empty()
+            }
             let question = unsafeBitCast(request, to: TranslatorRequest.self)
             if question.requestType != 6 { question.setClientType(2) }  // all but a hit test
             let answer = Answer<AnyObject?>()
             device.accessibility(request, queue: queue) { answer.give($0) }
-            return answer.wait(5) ?? empty()
+            if let reply = answer.wait(5) { return reply ?? empty() }
+            missed = true
+            return empty()
         }
     }
 

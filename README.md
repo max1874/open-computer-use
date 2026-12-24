@@ -153,7 +153,7 @@ The first argument is a booted simulator's name or UDID; a name two booted simul
 | `hinge`, `rotate` | a folding iPhone only: `hinge read`, `hinge set closed`, `tabletop`, `open` or degrees; `rotate left` or `right` |
 | `batch` | `--step "tap --id Save" --step "sleep 0.5"` or `--stdin`; stops at the first failure unless `--continue-on-error` |
 
-Each prints `{"command", "data": {"result"}, "didError"}`. `"didError": false` means the input was sent, not that the task is done: read the screen back. An error names its `delivery`; after `delivery_uncertain`, read the screen before anything else. A swipe up from the bottom edge does not go home; `button home` does. The commands, their options and this JSON are those of [AXe](https://github.com/cameroncooke/AXe), which this route ran as a separate program until 2026-12-24.
+Each prints `{"command", "data": {"result"}, "didError"}`. `"didError": false` means the input was sent, not that the task is done: read the screen back. An error carries a `message` and its `delivery`; after `delivery_uncertain`, read the screen before anything else. `slider` reads the value back and corrects its own drag. A swipe up from the bottom edge does not go home; `button home` does. The commands in the table and the shape of their results are those of [AXe](https://github.com/cameroncooke/AXe), which this route ran as a separate program until 2026-12-24; what is not in the table is gone.
 
 ## Guarantees
 

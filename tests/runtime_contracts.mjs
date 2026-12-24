@@ -47,16 +47,16 @@ test('the simulator route runs only listed commands on one resolved simulator', 
 test('a simulated touch lands only on the element it was chosen for', async () => {
   const simulator = await read('Sources/Simulator/Simulator.swift');
   const act = simulator.slice(simulator.indexOf('func act('), simulator.indexOf('func settled('));
-  const touch = act.indexOf('deliver(device, to: node, typing: typing)');
+  const touch = act.indexOf('deliver(device, to: node, on: display, typing: typing)');
   for (const guard of ['screen.fingerprint.hasPrefix(positional[0])', 'try resolve(screen.table, choice)',
-                       'try hit(device, node.centre)', 'landing.pid == screen.pid', 'lands(landing, on: target, in: screen)',
+                       'let display = try device.screen().active', 'try hit(device, node.centre)', 'landing.pid == screen.pid', 'lands(landing, on: target, in: screen)',
                        'let typing = textOperations.contains(action.operation) ? text : nil']) {
     assert.ok(act.indexOf(guard) >= 0 && act.indexOf(guard) < touch, guard);
   }
   // The text is checked before the tap, and the tap goes to the point that was checked.
   const deliver = simulator.slice(simulator.indexOf('func deliver('), simulator.indexOf('func frontmost('));
   const checked = deliver.indexOf('text.map(typing)');
-  assert.ok(checked >= 0 && checked < deliver.indexOf('.play(steps)'));
+  assert.ok(checked >= 0 && checked < deliver.indexOf('.play(steps, on: display)'));
   assert.deepEqual(deliver.match(/\.touch\(\[[^\]]*\]/g), ['.touch([node.centre]', '.touch([node.centre]']);
   // Once a step has gone out, nothing may report not_delivered.
   const device = await read('Sources/Simulator/Device.swift');
@@ -65,6 +65,7 @@ test('a simulated touch lands only on the element it was chosen for', async () =
   const raised = failed.match(/BridgeError\(/g).length;
   assert.equal(raised, 1);
   assert.equal((failed.match(/delivery: \.uncertain\)/g) || []).length, raised);
+  assert.ok(play.indexOf('now.rotation == display.rotation') < play.indexOf('try send('));
 });
 
 test('fallback input reaches only the shot window on top, then restores pointer and focus', async () => {
