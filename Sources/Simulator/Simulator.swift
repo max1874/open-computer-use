@@ -33,13 +33,13 @@ package func simulator(_ arguments: [String]) -> Int32 {
     let (device, command, rest) = (arguments[0], arguments[1], Array(arguments.dropFirst(2)))
     guard !rest.contains("--udid") else { return refuse("name the simulator once, before the command; do not pass --udid") }
     do {
-        // A UDID is leased before simctl is asked about it, so a pile of refused commands stays cheap.
-        let isUDID = UUID(uuidString: device) != nil
-        let named = isUDID ? device.uppercased() : try booted(device)
-        let leases = try (command == "act" ? ["input", "read"] : [reading.contains(command) ? "read" : "input"])
-            .map { try lease(named, $0) }
+        // Leased as it was named before simctl is asked about it, so a pile of refused commands stays
+        // cheap; then as the UDID, so two names for one simulator share a lease.
+        let kinds = command == "act" ? ["input", "read"] : [reading.contains(command) ? "read" : "input"]
+        var leases = try kinds.map { try lease(device, $0) }
         defer { leases.forEach { close($0) } }
-        let udid = isUDID ? try booted(named) : named
+        let udid = try booted(device)
+        if udid != device { leases += try kinds.map { try lease(udid, $0) } }
         switch command {
         case "observe":
             let screen = try describe(udid, device: device)
@@ -63,8 +63,9 @@ package func simulator(_ arguments: [String]) -> Int32 {
 /// A queue would let a runaway script pile up: on 2026-12-24 one that called itself started
 /// hundreds of `describe-ui` at once and stalled the whole Mac. The kernel drops the lease when
 /// the command exits, however it exits.
-func lease(_ udid: String, _ kind: String) throws -> Int32 {
-    let file = open("/private/tmp/open-computer-use-\(getuid())-\(udid)-\(kind).lock",
+func lease(_ device: String, _ kind: String) throws -> Int32 {
+    let name = device.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? device
+    let file = open("/private/tmp/open-computer-use-\(getuid())-\(name)-\(kind).lock",
                     O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
     guard file >= 0 else { throw BridgeError(message: "could not open the simulator's \(kind) lease") }
     guard flock(file, LOCK_EX | LOCK_NB) == 0 else {
