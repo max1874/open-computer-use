@@ -32,14 +32,19 @@ package func simulator(_ arguments: [String]) -> Int32 {
     }
     let (device, command, rest) = (arguments[0], arguments[1], Array(arguments.dropFirst(2)))
     guard !rest.contains("--udid") else { return refuse("name the simulator once, before the command; do not pass --udid") }
+    guard (["observe", "act"] + passthrough).contains(command) else {
+        return refuse("\(command) is not a simulator command; use observe, act or one of \(passthrough)")
+    }
     do {
         // Leased as it was named before simctl is asked about it, so a pile of refused commands stays
         // cheap; then as the UDID, so two names for one simulator share a lease.
-        let kinds = command == "act" ? ["input", "read"] : [reading.contains(command) ? "read" : "input"]
-        var leases = try kinds.map { try lease(device, $0) }
+        let reads = reading.contains(command) || (command == "hinge" && rest.first == "read")
+        let kinds = command == "act" ? ["input", "read"] : [reads ? "read" : "input"]
+        var leases: [Int32] = []
         defer { leases.forEach { close($0) } }
+        for kind in kinds { leases.append(try lease(device, kind)) }
         let udid = try booted(device)
-        if udid != device { leases += try kinds.map { try lease(udid, $0) } }
+        if udid != device { for kind in kinds { leases.append(try lease(udid, kind)) } }
         switch command {
         case "observe":
             let screen = try describe(udid, device: device)
@@ -47,10 +52,8 @@ package func simulator(_ arguments: [String]) -> Int32 {
             return 0
         case "act":
             return try act(udid, device: device, rest)
-        case _ where passthrough.contains(command):
-            return try run(["--output", "json", command] + rest + ["--udid", udid], capture: false).status
         default:
-            return refuse("\(command) is not a simulator command; use observe, act or one of \(passthrough)")
+            return try run(["--output", "json", command] + rest + ["--udid", udid], capture: false).status
         }
     } catch let error as BridgeError {
         return refuse(error.message)
