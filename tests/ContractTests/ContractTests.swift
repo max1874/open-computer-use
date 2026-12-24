@@ -210,6 +210,17 @@ final class SimulatorContracts: XCTestCase {
         XCTAssertEqual(found.first?.value, "")
     }
 
+    func testOneCommandAtATimeLooksAtASimulatorAndOneTouchesIt() throws {
+        let udid = UUID().uuidString
+        let reading = try lease(udid, "read"), touching = try lease(udid, "input")
+        XCTAssertThrowsError(try lease(udid, "read"))
+        XCTAssertThrowsError(try lease(udid, "input"))
+        close(try lease(UUID().uuidString, "read"))
+        close(reading)
+        close(try lease(udid, "read"))
+        close(touching)
+    }
+
     func testOnlyListedAXeCommandsPassThrough() {
         for outside in ["agent", "remote", "init", "serve", "shutdown", "list-devices", "device-port"] {
             XCTAssertFalse(passthrough.contains(outside), outside)

@@ -21,6 +21,9 @@ package let passthrough = ["describe-ui", "displays", "screenshot", "tap", "touc
                            "gesture", "type", "key", "key-sequence", "key-combo", "button", "slider", "hinge",
                            "rotate", "batch"]
 
+/// Commands that only look. One of them may run beside one input, so a held drag can be photographed.
+let reading: Set<String> = ["observe", "describe-ui", "displays", "screenshot"]
+
 /// `<device> observe [--text]`, `<device> act <fingerprint> <operation> [target] [--text T]`,
 /// or `<device> <axe command> [arguments]`.
 package func simulator(_ arguments: [String]) -> Int32 {
@@ -29,8 +32,19 @@ package func simulator(_ arguments: [String]) -> Int32 {
     }
     let (device, command, rest) = (arguments[0], arguments[1], Array(arguments.dropFirst(2)))
     guard !rest.contains("--udid") else { return refuse("name the simulator once, before the command; do not pass --udid") }
+    guard (["observe", "act"] + passthrough).contains(command) else {
+        return refuse("\(command) is not a simulator command; use observe, act or one of \(passthrough)")
+    }
     do {
+        // Leased as it was named before simctl is asked about it, so a pile of refused commands stays
+        // cheap; then as the UDID, so two names for one simulator share a lease.
+        let reads = reading.contains(command) || (command == "hinge" && rest.first == "read")
+        let kinds = command == "act" ? ["input", "read"] : [reads ? "read" : "input"]
+        var leases: [Int32] = []
+        defer { leases.forEach { close($0) } }
+        for kind in kinds { leases.append(try lease(device, kind)) }
         let udid = try booted(device)
+        if udid != device { for kind in kinds { leases.append(try lease(udid, kind)) } }
         switch command {
         case "observe":
             let screen = try describe(udid, device: device)
@@ -38,16 +52,31 @@ package func simulator(_ arguments: [String]) -> Int32 {
             return 0
         case "act":
             return try act(udid, device: device, rest)
-        case _ where passthrough.contains(command):
-            return try run(["--output", "json", command] + rest + ["--udid", udid], capture: false).status
         default:
-            return refuse("\(command) is not a simulator command; use observe, act or one of \(passthrough)")
+            return try run(["--output", "json", command] + rest + ["--udid", udid], capture: false).status
         }
     } catch let error as BridgeError {
         return refuse(error.message)
     } catch {
         return refuse("\(error)")
     }
+}
+
+/// One command at a time looks at a simulator and one touches it; a second is refused, not queued.
+/// A queue would let a runaway script pile up: on 2026-12-24 one that called itself started
+/// hundreds of `describe-ui` at once and stalled the whole Mac. The kernel drops the lease when
+/// the command exits, however it exits.
+func lease(_ device: String, _ kind: String) throws -> Int32 {
+    let name = device.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? device
+    let file = open("/private/tmp/open-computer-use-\(getuid())-\(name)-\(kind).lock",
+                    O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard file >= 0 else { throw BridgeError(message: "could not open the simulator's \(kind) lease") }
+    guard flock(file, LOCK_EX | LOCK_NB) == 0 else {
+        close(file)
+        throw BridgeError(message: "another command is \(kind == "read" ? "reading" : "touching") this simulator; "
+                          + "run commands on one simulator one after another")
+    }
+    return file
 }
 
 func refuse(_ detail: String) -> Int32 {
