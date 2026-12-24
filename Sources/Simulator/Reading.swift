@@ -59,8 +59,8 @@ final class Reader: NSObject {
         return try answered(within: 45) { describe(root, fields) }
     }
 
-    /// What is at a point of the screen as held, whichever process it belongs to; `deep` adds what
-    /// it contains. The first answers after an app opens can be a blank element.
+    /// What is at a point of the screen as held, whichever process it belongs to; `deep` describes
+    /// what it contains. The first answers after an app opens can be a blank element.
     func hit(_ point: CGPoint, _ fields: Set<Field> = Set(Field.allCases), deep: Bool = true) throws -> [String: Any]? {
         let display = try device.screen().active
         let panel = try display.panel(point)
@@ -87,14 +87,18 @@ final class Reader: NSObject {
     /// until accessibility is loaded for it. An app that never has anything is returned as it is.
     private func awake(on display: Display, within limit: TimeInterval) throws -> AnyObject? {
         let end = uptime() + limit
-        var asked = false
+        var asked = false, failure: Error?
         while true {
-            let (root, filled) = try answered(within: 10) { () -> (AnyObject?, Bool) in
+            let (root, filled) = (try? answered(within: 10) { () -> (AnyObject?, Bool) in
                 let root = translator.frontmost(display.id, token: token).flatMap(element)
                 return (root, root.map { !children(unsafeBitCast($0, to: PlatformElement.self).attributes(["AXChildren"])).isEmpty } ?? false)
+            }) ?? (nil, false)
+            if filled { return root }
+            if uptime() > end {
+                if let failure { throw failure }
+                return root
             }
-            if filled || uptime() > end { return root }
-            if asked { usleep(250_000) } else { try device.loadAccessibility() }
+            if asked { usleep(250_000) } else { do { try device.loadAccessibility() } catch { failure = error } }
             asked = true
         }
     }
@@ -138,7 +142,7 @@ final class Reader: NSObject {
                 out[field.rawValue] = plain(read[field.attribute!])
             }
         }
-        out["children"] = deep ? children(read).map { describe($0, fields) } : []
+        out["children"] = children(read).map { deep ? describe($0, fields) : [:] }
         return out
     }
 
@@ -161,7 +165,7 @@ final class Reader: NSObject {
             if question.requestType != 6 { question.setClientType(2) }  // all but a hit test
             let answer = Answer<AnyObject?>()
             device.accessibility(request, queue: queue) { answer.give($0) }
-            if let reply = answer.wait(5) { return reply ?? empty() }
+            if let reply = answer.wait(5) ?? nil { return reply }
             missed = true
             return empty()
         }

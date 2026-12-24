@@ -164,14 +164,16 @@ private func perform(_ command: String, _ arguments: [String], on device: Device
         let at = { CGPoint(x: node.frame.minX + inset + run * $0 / 100, y: node.frame.midY) }
         // How far the thumb goes for a given drag differs between sliders, so each drag corrects the last.
         var gain = 1.0, value = node.value
-        for _ in 0..<3 where abs(now - wanted) > 1 {
+        for attempt in 0..<3 where abs(now - wanted) > 1 {
             let aim = min(max(now + (wanted - now) / gain, 0), 100)
-            _ = try play(stroke([at(now), at(aim)], taking: 0.4, moves: 30, hold: 0.2), options)
-            let after = try sent { try find(options, by: ["--id", "--label"], on: device) }
-            value = after.value
-            guard let reached = percent(after) else { break }
-            gain = min(max((reached - now) / (aim - now), 0.5), 2)
-            now = reached
+            let drag = { try play(stroke([at(now), at(aim)], taking: 0.4, moves: 30, hold: 0.2), options) }
+            _ = try attempt == 0 ? drag() : sent(drag)
+            try sent {
+                let after = try find(options, by: ["--id", "--label"], on: device)
+                guard let reached = percent(after) else { throw BridgeError(message: "the slider's value could not be read") }
+                gain = min(max((reached - now) / (aim - now), 0.5), 2)
+                (value, now) = (after.value, reached)
+            }
         }
         guard abs(now - wanted) <= 5 else {
             throw BridgeError(message: "the slider was dragged and reads \(value)", delivery: .uncertain)

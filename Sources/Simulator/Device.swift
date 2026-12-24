@@ -296,9 +296,6 @@ final class Hand {
     private static let digitizer = "com.apple.coredevice.feature.remote.hid.digitizer"
     private let device: Device
     private let service: Service
-    /// iOS cancels a touch that is down within the first 0.1 s of a new connection (27.0): the app
-    /// sees nothing, and the command would report success.
-    private let ready: TimeInterval
     private var touching: [CGPoint]?
     private var keys: [Int] = [], buttons: [Int] = []
 
@@ -306,21 +303,25 @@ final class Hand {
         self.device = device
         service = try device.service(Self.digitizer)
         _ = try service.ask(["isBarrier": true], within: 10)
-        ready = uptime() + 0.3
+        // iOS cancels a touch that is down within the first 0.1 s of a new connection (27.0): the
+        // app sees nothing, and the command would report success.
+        usleep(300_000)
     }
 
     /// Check every point first, then send the steps in time. Points chosen on a display that has
     /// since folded or turned are refused. A step that fails is never sent again; what is held at
     /// that moment is let go.
     func play(_ steps: [Step], on display: Display) throws {
+        for case .touch(let points, _) in steps { for point in points { _ = try display.panel(point) } }
+        let first = steps.firstIndex { if case .wait = $0 { return false } else { return true } } ?? steps.count
+        for case .wait(let seconds) in steps[..<first] { usleep(UInt32(seconds * 1_000_000)) }
         let now = try device.screen().active
         guard now.id == display.id, now.rotation == display.rotation else {
             throw BridgeError(message: "the phone was folded or turned meanwhile; nothing was sent")
         }
-        for case .touch(let points, _) in steps { for point in points { _ = try display.panel(point) } }
-        var due = max(uptime(), ready)
+        var due = uptime()
         do {
-            for step in steps {
+            for step in steps[first...] {
                 if case .wait(let seconds) = step { due += seconds; continue }
                 let early = due - uptime()
                 if early > 0 { usleep(UInt32(early * 1_000_000)) }

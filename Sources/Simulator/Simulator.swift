@@ -276,7 +276,9 @@ func act(_ device: Device, named name: String, _ arguments: [String]) throws -> 
         return refuse("the target is not on this screen")
     }
     let typing = textOperations.contains(action.operation) ? text : nil
+    // Ready to touch before asking, so that little can come between the answer and the touch.
     let display = try device.screen().active
+    _ = try device.hand()
     let landing = try hit(device, node.centre)
     guard let landing, landing.pid == screen.pid, lands(landing, on: target, in: screen) else {
         let found = landing.map { "\($0.role.dropFirst(2)) \(quote($0.name))" } ?? "nothing readable"
@@ -320,7 +322,9 @@ func lands(_ landing: Node, on target: Element, in screen: Screen) -> Bool {
             && abs(a.height - b.height) < 0.5
     }
     let toggles = screen.nodes.filter(\.toggles)
-    let bare = toggles.contains { $0.path == target.path } ? toggles.filter { ["", target.label].contains($0.name) }.map(\.path) : []
+    let bare = toggles.contains { $0.path == target.path } ? toggles.filter {
+        ["", target.label].contains($0.name) && ["", target.identifier].contains($0.identifier)
+    }.map(\.path) : []
     let others = Set(screen.elements.map(\.path)).subtracting([target.path] + bare)
     return screen.nodes.contains { node in
         let inside = node.path == target.path || node.path.hasPrefix(target.path + ".") && !others.contains(node.path)
@@ -380,7 +384,7 @@ func process(_ executable: String, _ arguments: [String]) throws -> (status: Int
     child.standardOutput = FileHandle.nullDevice
     child.standardError = error
     try child.run()
-    let limit = DispatchWorkItem { child.terminate() }
+    let limit = DispatchWorkItem { kill(child.processIdentifier, SIGKILL) }
     DispatchQueue.global().asyncAfter(deadline: .now() + 30, execute: limit)
     defer { limit.cancel() }
     let message = String(decoding: error.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
