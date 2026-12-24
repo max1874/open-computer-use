@@ -25,38 +25,46 @@ test('the background bridge cannot reach the visual fallback or the simulator', 
   }
 });
 
-test('the simulator route runs only listed AXe commands on one resolved simulator', async () => {
+test('the simulator route runs only listed commands on one resolved simulator', async () => {
   const simulator = await read('Sources/Simulator/Simulator.swift');
-  const listed = simulator.slice(simulator.indexOf('package let passthrough = ['), simulator.indexOf('package func simulator('));
-  for (const outside of ['agent', 'remote', 'init', 'serve', 'shutdown', 'list-devices', 'device-port']) {
+  const commands = await read('Sources/Simulator/Commands.swift');
+  const device = await read('Sources/Simulator/Device.swift');
+  const start = commands.indexOf('package let commands = [');
+  const listed = commands.slice(start, commands.indexOf('func run('));
+  assert.ok(start >= 0 && listed.length > 0);
+  for (const outside of ['agent', 'remote', 'init', 'serve', 'boot', 'shutdown', 'erase', 'list-devices', 'device-port']) {
     assert.doesNotMatch(listed, new RegExp(`"${outside}"`), outside);
   }
-  const refusal = simulator.indexOf('guard (["observe", "act"] + passthrough).contains(command) else {');
+  const refusal = simulator.indexOf('guard (["observe", "act"] + commands).contains(command) else {');
   assert.ok(refusal >= 0 && refusal < simulator.indexOf('try lease('));
-  assert.equal(simulator.match(/\["axe"\]/g).length, 1);
   assert.match(simulator, /guard !rest\.contains\("--udid"\)/);
-  const calls = simulator.match(/try run\(\[[\s\S]*?capture:/g);
-  assert.equal(calls.length, 6);
-  for (const call of calls) assert.match(call, /"--udid", udid/, call);
+  // The only program it starts is Xcode's, to take a picture of that simulator.
+  const calls = [simulator, commands, device].flatMap((text) => text.match(/try process\(.*/g) || []);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], /"\/usr\/bin\/xcrun", \["simctl", "io", udid, "screenshot"/);
 });
 
 test('a simulated touch lands only on the element it was chosen for', async () => {
   const simulator = await read('Sources/Simulator/Simulator.swift');
   const act = simulator.slice(simulator.indexOf('func act('), simulator.indexOf('func settled('));
-  const touch = act.indexOf('deliver(udid, at: point');
+  const touch = act.indexOf('deliver(device, to: node, typing: typing)');
   for (const guard of ['screen.fingerprint.hasPrefix(positional[0])', 'try resolve(screen.table, choice)',
-                       'landing.pid == screen.pid', 'lands(landing, on: target, in: screen)',
+                       'try hit(device, node.centre)', 'landing.pid == screen.pid', 'lands(landing, on: target, in: screen)',
                        'let typing = textOperations.contains(action.operation) ? text : nil']) {
     assert.ok(act.indexOf(guard) >= 0 && act.indexOf(guard) < touch, guard);
   }
-  assert.match(act, /deliver\(udid, at: point, typing: typing\)/);
-  // After the tap has gone out, nothing in deliver may report not_delivered.
+  // The text is checked before the tap, and the tap goes to the point that was checked.
   const deliver = simulator.slice(simulator.indexOf('func deliver('), simulator.indexOf('func frontmost('));
-  const afterTap = deliver.slice(deliver.indexOf('guard tap.status == 0'));
-  assert.doesNotMatch(afterTap, /return \.failure\(error\)/);
-  const raised = afterTap.match(/BridgeError\(/g).length;
-  assert.ok(raised >= 3);
-  assert.equal((afterTap.match(/delivery: \.uncertain\)/g) || []).length, raised);
+  const checked = deliver.indexOf('text.map(typing)');
+  assert.ok(checked >= 0 && checked < deliver.indexOf('.play(steps)'));
+  assert.deepEqual(deliver.match(/\.touch\(\[[^\]]*\]/g), ['.touch([node.centre]', '.touch([node.centre]']);
+  // Once a step has gone out, nothing may report not_delivered.
+  const device = await read('Sources/Simulator/Device.swift');
+  const play = device.slice(device.indexOf('func play('), device.indexOf('private var held'));
+  const failed = play.slice(play.indexOf('} catch {'));
+  const raised = failed.match(/BridgeError\(/g).length;
+  assert.equal(raised, 1);
+  assert.equal((failed.match(/delivery: \.uncertain\)/g) || []).length, raised);
 });
 
 test('fallback input reaches only the shot window on top, then restores pointer and focus', async () => {

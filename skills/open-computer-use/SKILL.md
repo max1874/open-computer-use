@@ -1,6 +1,6 @@
 ---
 name: open-computer-use
-description: "Operate native macOS apps in the background through the accessibility tree, without moving the user's pointer or taking focus: read an app's controls, press buttons, fill fields, pick menu items and options, then read the result back; apps inside an iOS Simulator through AXe, also in the background; for windows with no accessibility tree (Steam and other Chromium/CEF surfaces), a screenshot-and-click fallback that briefly takes the pointer and focus. Use for desktop apps, System Settings, dialogs and Xcode's Device Hub — anything a shell command or browser-harness cannot reach."
+description: "Operate native macOS apps in the background through the accessibility tree, without moving the user's pointer or taking focus: read an app's controls, press buttons, fill fields, pick menu items and options, then read the result back; apps inside an iOS Simulator, also in the background; for windows with no accessibility tree (Steam and other Chromium/CEF surfaces), a screenshot-and-click fallback that briefly takes the pointer and focus. Use for desktop apps, System Settings, dialogs and Xcode's Device Hub — anything a shell command or browser-harness cannot reach."
 ---
 
 # open-computer-use
@@ -114,13 +114,23 @@ sent nothing: something lies on top (an open menu, or a system sheet such as the
 photo picker that the table cannot see; the header then says `covered`). Close
 it first, or work the sheet through the commands below.
 
-Any other first word goes to AXe unchanged (`axe help <command>`):
+Any other first word is one command (a wrong option lists the right ones):
 
 ```bash
 open-computer-use sim <device> screenshot --output shot.png
+open-computer-use sim <device> describe-ui --minimal-keys    # the whole tree; --point x,y for one spot
 open-computer-use sim <device> tap -x 120 -y 400             # points; `displays` gives the size
-open-computer-use sim <device> key 41                         # HID keycode: escape
-open-computer-use sim <device> hinge set closed               # iPhone Duo: closed, 130, open
+open-computer-use sim <device> tap --label Save --wait-timeout 5   # or --id; --hold, --count 2, --touches 2
+open-computer-use sim <device> swipe --start-x 200 --start-y 600 --end-x 200 --end-y 200 --duration 0.4
+open-computer-use sim <device> drag --start-x 80 --start-y 500 --end-x 80 --end-y 700 --hold 0.8
+open-computer-use sim <device> touch -x 120 -y 400 --down --up --delay 3   # held; look at it from a second command
+open-computer-use sim <device> gesture scroll-up              # scroll-*, swipe-from-*-edge, pinch --scale, rotate --degrees
+open-computer-use sim <device> type 'hello'                   # US keyboard only; --stdin, --file
+open-computer-use sim <device> key 41                         # HID keycode: escape; key-combo --modifiers 227 --key 4
+open-computer-use sim <device> button home                    # lock, siri; a swipe up does not go home
+open-computer-use sim <device> slider --id volume --value 80
+open-computer-use sim <device> hinge set closed               # iPhone Duo: closed, 130, open; hinge read; rotate left
+open-computer-use sim <device> batch --step "tap --id Save" --step "sleep 0.5" --step "key 40"
 ```
 
 Run the commands for one simulator one after another: while one reads its screen a
@@ -131,7 +141,6 @@ if you did not start it, another session is using that simulator.
 
 Those taps are not checked against anything, so read a screenshot first and
 read the screen back after. Boot or shut down only a simulator this task owns.
-If AXe is missing, ask the user before installing it.
 
 ## Visual fallback
 
