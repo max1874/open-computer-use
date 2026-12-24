@@ -31,7 +31,8 @@ test('the simulator route runs only listed AXe commands on one resolved simulato
   for (const outside of ['agent', 'remote', 'init', 'serve', 'shutdown', 'list-devices', 'device-port']) {
     assert.doesNotMatch(listed, new RegExp(`"${outside}"`), outside);
   }
-  assert.match(simulator, /case _ where passthrough\.contains\(command\):/);
+  const refusal = simulator.indexOf('guard (["observe", "act"] + passthrough).contains(command) else {');
+  assert.ok(refusal >= 0 && refusal < simulator.indexOf('try lease('));
   assert.equal(simulator.match(/\["axe"\]/g).length, 1);
   assert.match(simulator, /guard !rest\.contains\("--udid"\)/);
   const calls = simulator.match(/try run\(\[[\s\S]*?capture:/g);
