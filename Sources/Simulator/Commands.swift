@@ -526,9 +526,11 @@ private func rotate(_ device: Device, right: Bool, by limit: Double) throws -> (
 private func steady(_ device: Device, by deadline: TimeInterval, _ wanted: (Display) -> Bool) throws -> Display {
     var last: Display?, since = uptime()
     while uptime() < deadline {
-        let now = try device.screen(within: max(1, deadline - uptime())).active
+        let asked = uptime()
+        let now = try device.screen(within: max(1, deadline - asked)).active
         if now != last { (last, since) = (now, uptime()) }
-        if wanted(now), uptime() - since > 0.5 { return now }
+        // An answer that took 5 s has already seen the displays stay the same.
+        if wanted(now), uptime() - since > 0.5 || uptime() - asked > 5 { return now }
         usleep(100_000)
     }
     throw BridgeError(message: "the screen did not follow within the time given; the app in front may not support that orientation")

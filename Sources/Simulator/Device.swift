@@ -185,12 +185,13 @@ final class Device {
                                         "type": type, "value": value] as CFDictionary, 1)?.takeRetainedValue() else {
             throw BridgeError(message: "could not encode the \(source) event")
         }
-        // The simulator drops this event while a touch connection is open and for up to 0.4 s after
-        // it closes, and the last touch may have come from another command (Xcode 27.3).
-        opened = nil
-        usleep(1_000_000)
         let name = "com.apple.coredevice.feature.remote.hid.vendordefined"
+        // The simulator makes a set of input devices for each connection and removes them when it
+        // closes. That takes 0.2 s, and over 1 s right after a touch connection has closed, so an
+        // event is sent only once the barrier has been answered: closing earlier would lose it.
+        opened = nil
         let vendor = try service(name)
+        _ = try vendor.ask(["isBarrier": true], within: 10)
         vendor.tell(["messageType": "IndigoVendorDefinedEvent", "isBarrier": false, "featureIdentifier": name,
                      "payload": ["usagePage": UInt64(0xFF61), "usage": UInt64(0x5B), "version": UInt64(0),
                                  "data": data as Data] as [String: Any]])
