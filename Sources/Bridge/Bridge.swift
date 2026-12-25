@@ -932,6 +932,24 @@ func focus(_ element: AXUIElement, pid: pid_t) throws {
     }
 }
 
+/// Whether a browser engine draws the field.
+func isWebField(_ element: AXUIElement) -> Bool {
+    var names: CFArray?
+    recordRead(AXUIElementCopyAttributeNames(element, &names))
+    return (names as? [String])?.contains("AXDOMIdentifier") == true
+}
+
+let menuKeys: Set = ["cmd+a", "cmd+c", "cmd+x", "cmd+v", "cmd+z", "cmd+shift+z"]
+
+/// AppKit leaves these to the menu bar, which an app in the background does not run: the key does
+/// nothing and the Mac beeps. A browser engine handles them itself.
+func requireMenuKey(_ key: String, in element: AXUIElement, pid: pid_t) throws {
+    guard menuKeys.contains(key), frontmostPID() != pid else { return }
+    let isWeb = isWebField(element)
+    try requireReadable()
+    guard isWeb else { throw BridgeError(message: "\(key) is a menu command, which this app runs only in front") }
+}
+
 func textRange(_ element: AXUIElement) -> CFRange? {
     guard let raw = attr(element, kAXSelectedTextRangeAttribute), CFGetTypeID(raw) == AXValueGetTypeID(),
         AXValueGetType(raw as! AXValue) == .cfRange else { return nil }
@@ -950,6 +968,10 @@ func selectText(_ element: AXUIElement, start: Int, length: Int, pid: pid_t) thr
             "verified": after?.location == start && after?.length == length]
 }
 
+func selectAll(_ element: AXUIElement, pid: pid_t) throws -> [String: Any] {
+    try selectText(element, start: 0, length: (string(element, kAXValueAttribute) as NSString).length, pid: pid)
+}
+
 func pasteText(_ text: String, into element: AXUIElement, pid: pid_t) throws -> String {
     try focus(element, pid: pid)
     if settable(element, kAXSelectedTextAttribute) {
@@ -957,6 +979,7 @@ func pasteText(_ text: String, into element: AXUIElement, pid: pid_t) throws -> 
         guard result == .success else { throw mutationError(result, "text insertion failed: \(describe(result))") }
         return "AXSelectedText"
     }
+    try requireMenuKey("cmd+v", in: element, pid: pid)
     let pasteboard = NSPasteboard.general
     let saved = (pasteboard.pasteboardItems ?? []).map { item in
         item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
@@ -1087,12 +1110,12 @@ func executeAction(_ action: Action, on page: Page, app: NSRunningApplication, t
     case "KEY_CHORD":
         guard let key = action.key else { throw BridgeError(message: "KEY_CHORD needs a key") }
         guard editingKeys.contains(key) else { throw BridgeError(message: "unsupported field editing key") }
-        try focus(element, pid: pid)
-        // Native selection also works when an inactive app has not validated Edit > Select All.
+        // Native selection also works in the background, where Edit > Select All does not.
         if key == "cmd+a", !secure, settable(element, kAXSelectedTextRangeAttribute) {
-            let length = (string(element, kAXValueAttribute) as NSString).length
-            return try selectText(element, start: 0, length: length, pid: pid)
+            return try selectAll(element, pid: pid)
         }
+        try requireMenuKey(key, in: element, pid: pid)
+        try focus(element, pid: pid)
         try pressKey(key, pid: pid)
         return ["detail": "key delivered to observed field", "mechanism": "CGEvent→pid"]
     case "SELECT_TEXT":
@@ -1135,16 +1158,15 @@ func executeAction(_ action: Action, on page: Page, app: NSRunningApplication, t
         // reads back empty while the content is still in the editor, and the
         // next write brings it back into view.
         //
-        // So the old contents are erased first, through the keyboard. It is
-        // done unconditionally rather than only when the field looks occupied,
-        // because on this composer an empty field does not look empty: with
-        // nothing in it the value reads back as the placeholder, "Message
-        // HJDM", and no attribute distinguishes that from someone having typed
-        // those words. Erasing either way costs one key pair and removes the
-        // question.
+        // So a web field's old contents are erased first, through the keyboard.
+        // It is done whether or not the field looks occupied, because on this
+        // composer an empty field does not look empty: with nothing in it the
+        // value reads back as the placeholder, "Message HJDM", and no attribute
+        // distinguishes that from someone having typed those words. Erasing
+        // either way costs one key pair and removes the question.
         //
-        // Erasing first is also what makes the read-back below worth anything.
-        // Reading the value on its own proves nothing when the field already
+        // Erasing first is also what makes the read-back below worth anything
+        // there. Reading the value on its own proves nothing when the field already
         // happened to hold what was about to be written — the check passes
         // whether or not the write did anything. Against a field that was just
         // emptied, a match means the text arrived.
@@ -1154,7 +1176,9 @@ func executeAction(_ action: Action, on page: Page, app: NSRunningApplication, t
         // else would destroy something nobody asked about.
         var delivered = focused == .success
         do {
-            if focused == .success, focusedElement(pid).map({ CFEqual($0, element) }) == true {
+            let isWeb = isWebField(element)
+            try requireReadable()
+            if isWeb, focused == .success, focusedElement(pid).map({ CFEqual($0, element) }) == true {
                 try pressKey("cmd+a", pid: pid)
                 delivered = true
                 sleepMs(20)
@@ -1173,6 +1197,9 @@ func executeAction(_ action: Action, on page: Page, app: NSRunningApplication, t
                     throw BridgeError(
                         message: "the field refused both the value (\(describe(result))) and focus "
                             + "(\(describe(focused))); typing now would go somewhere unknown")
+                }
+                if !isWeb, !secure, settable(element, kAXSelectedTextRangeAttribute) {
+                    _ = try selectAll(element, pid: pid)
                 }
                 try requireReadable()
                 mechanism = try pasteText(text, into: element, pid: pid)

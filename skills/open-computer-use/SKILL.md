@@ -70,7 +70,7 @@ The target app must be running. Start one without bringing it forward with
 | `TYPE_TEXT` | replace a field's whole contents with `--text` |
 | `PASTE_TEXT` | insert `--text` at the field's selection |
 | `SELECT_TEXT` | select `--start`/`--length` (UTF-16) in a field |
-| `KEY_CHORD` | send an editing key (`--key`: `cmd+a`, `return`, `tab`, `down`, …) to that field's app only |
+| `KEY_CHORD` | send an editing key (`--key`: `cmd+a`, `return`, `tab`, `down`, …) to that field's app only; copy, cut, paste and undo are menu commands, `refused` in a native field while its app is in the background |
 | `SELECT` | pick an option of a pop-up button; targets are the `options` keys |
 | `CLICK` | select a row through the app's native selection API |
 | `MENU` | run a menu-bar command; offered only while the app is already active |
