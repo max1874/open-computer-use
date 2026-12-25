@@ -1037,16 +1037,17 @@ func execute(_ action: Action, on page: Page, text: String?) throws -> [String: 
     dispatchProcess = (page.pid, page.instance)
     dispatchStarted = false
     defer { dispatchProcess = nil }
-    let focus = FocusGuard(target: page.pid)
-    do {
+    let (result, focus) = watchingFocus(of: page.pid) {
+        // An app can come forward a moment after it has answered, so keep watching while it settles.
+        defer { if dispatchStarted { sleepMs(settleMilliseconds(action.operation)) } }
         let result = try executeAction(action, on: page, app: app, text: text)
-        // An app can come forward a moment after it has answered, so watch while it settles.
-        sleepMs(settleMilliseconds(action.operation))
         try requireProcess()
-        return result.merging(focus.finish().fields) { _, fact in fact }
+        return result
+    }
+    do {
+        return try result.get().merging(focus.fields) { _, fact in fact }
     } catch var error as BridgeError {
-        if dispatchStarted { sleepMs(settleMilliseconds(action.operation)) }
-        error.focus = focus.finish()
+        error.focus = focus
         throw error
     }
 }

@@ -17,8 +17,8 @@ test('the native bridge has no activation, cursor delivery or screenshot escape 
 test('the bridge activates only the app the user was in, after the target took the front', async () => {
   const guard = await read('Sources/Bridge/FocusGuard.swift');
   assert.deepEqual(guard.match(/\.activate\s*\([^)]*\)/g), ['.activate()']);
-  assert.match(guard, /guard pid == target else \{ front = pid; return \}/);
-  assert.match(guard, /if !userSwitched\(\) \{ handedBack = NSRunningApplication\(processIdentifier: front\)\?\.activate\(\)/);
+  assert.match(guard, /if app\.processIdentifier == target \{ handBack\(\) \} else \{ user = app\.processIdentifier \}/);
+  assert.match(guard, /if !userSwitched\(\) \{ handedBack = NSRunningApplication\(processIdentifier: user\)\?\.activate\(\)/);
 });
 
 test('the background bridge cannot reach the visual fallback or the simulator', async () => {

@@ -6,46 +6,36 @@
 import AppKit
 import Core
 
-final class FocusGuard {
-    private let target: pid_t
-    private let lock = NSLock()
-    private var front: pid_t
-    private var taken = false
-    private var handedBack = false
-    private var observer: NSObjectProtocol?
-
-    init(target: pid_t) {
-        self.target = target
-        front = frontmostPID()
-        guard front != target else { return }
-        // Its own queue: a command has no main run loop to deliver on.
-        let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = 1
-        observer = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: queue
-        ) { [weak self] note in
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            self?.activated(app.processIdentifier)
-        }
+/// Run one operation while watching who is in front. macOS announces an activation only to
+/// a running main run loop, so the operation has its own thread and this one runs the loop.
+func watchingFocus<T>(of target: pid_t, _ operation: @escaping () throws -> T) -> (result: Result<T, Error>, focus: FocusFacts) {
+    var user = frontmostPID()
+    let guarded = user != target
+    var taken = false, handedBack = false
+    func handBack() {
+        taken = true
+        if !userSwitched() { handedBack = NSRunningApplication(processIdentifier: user)?.activate() == true }
     }
-
-    private func activated(_ pid: pid_t) {
-        lock.withLock {
-            guard pid == target else { front = pid; return }  // the user moved on; that app is theirs now
-            taken = true
-            if !userSwitched() { handedBack = NSRunningApplication(processIdentifier: front)?.activate() == true }
-        }
+    let center = NSWorkspace.shared.notificationCenter
+    let observer = center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil) { note in
+        guard guarded, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        // Any other app is where the user went meanwhile; that one is theirs now.
+        if app.processIdentifier == target { handBack() } else { user = app.processIdentifier }
     }
+    defer { center.removeObserver(observer) }
 
-    /// Stop watching. The front is read once more, for an activation nothing announced.
-    func finish() -> FocusFacts {
-        guard let observer else { return FocusFacts() }
-        if frontmostPID() == target { activated(target) }
-        NSWorkspace.shared.notificationCenter.removeObserver(observer)
-        guard lock.withLock({ taken }) else { return FocusFacts() }
-        for _ in 0..<50 where handedBack && frontmostPID() == target { sleepMs(20) }
-        return FocusFacts(taken: true, restored: frontmostPID() != target)
-    }
+    var result: Result<T, Error>!
+    let running = DispatchGroup()
+    DispatchQueue.global(qos: .userInitiated).async(group: running) { result = Result(catching: operation) }
+    func listen() { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005)) }
+    while running.wait(timeout: .now() + 0.001) == .timedOut { listen() }
+
+    guard guarded else { return (result, FocusFacts()) }
+    // Once more, for an activation nothing announced.
+    if !taken, frontmostPID() == target { handBack() }
+    let deadline = Date().addingTimeInterval(1)
+    while handedBack, frontmostPID() == target, Date() < deadline { listen() }
+    return (result, FocusFacts(taken: taken, restored: taken && frontmostPID() != target))
 }
 
 /// A click or a modifier key on the real hardware within the last second: the user may

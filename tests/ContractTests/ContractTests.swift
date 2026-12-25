@@ -267,13 +267,12 @@ final class FocusContracts: XCTestCase {
         let user = try open("TextEdit", "-n")
         defer { [target, user].forEach { $0.forceTerminate() } }
         XCTAssertTrue(wait(for: user))
-        let quiet = FocusGuard(target: target.processIdentifier)
-        XCTAssertFalse(quiet.finish().taken)
+        XCTAssertFalse(watchingFocus(of: target.processIdentifier) { usleep(100_000) }.focus.taken)
 
-        let guarded = FocusGuard(target: target.processIdentifier)
-        _ = try open("Calculator")
-        usleep(300_000)
-        let facts = guarded.finish()
+        let facts = watchingFocus(of: target.processIdentifier) {
+            _ = try self.open("Calculator")
+            usleep(300_000)
+        }.focus
         XCTAssertTrue(facts.taken)
         XCTAssertTrue(facts.restored)
         XCTAssertTrue(wait(for: user))
