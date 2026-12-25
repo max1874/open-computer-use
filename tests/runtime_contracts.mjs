@@ -87,7 +87,7 @@ test('only an unread identifier can stand in for a present one', () => {
   assert.match(walk, /if identity\.identifier\.isEmpty, metadata\(element\)\.unreadIdentifier \{\s*unreadIDs/);
 });
 
-test('observing and acting read a control through one rule', () => {
+test('observing and acting read a control through one rule', async () => {
   // A SwiftUI toolbar button has no readable subrole. The table offered it and a second
   // reader in the executor then refused it, on every press (2026-12-21).
   assert.equal(source.match(/AXUIElementCopyMultipleAttributeValues\(/g).length, 1);
@@ -99,7 +99,13 @@ test('observing and acting read a control through one rule', () => {
   assert.match(source, /targets: Dictionary\(uniqueKeysWithValues: snap\.elements\.filter\(\\\.identityProven\)/);
   assert.match(act, /action\.path\.flatMap\(\{ page\.targets\[\$0\] \}\)/);
   const start = source.slice(source.indexOf('func startInput('), source.indexOf('func post('));
-  assert.ok(start.indexOf('try requireProcess()') < start.indexOf('census = nil'));
+  const checked = start.indexOf('try requireProcess()');
+  assert.ok(checked >= 0 && checked < start.indexOf('census = nil'));
+  // No other act can run between that census and its input.
+  const command = await read('Sources/open-computer-use/main.swift');
+  const main = command.slice(command.indexOf('func act('), command.indexOf('func main('));
+  const held = main.indexOf('try holdInput()');
+  assert.ok(held >= 0 && held < main.indexOf('try observe(app)'));
 });
 
 test('native row clicks cannot fall through to a physical pointer route', () => {
@@ -127,7 +133,8 @@ test('editing requires a window editor', () => {
 test('scrolling uses a proven observed area and native vertical page controls', () => {
   const execute = source.slice(source.indexOf('func executeAction('));
   const scroll = execute.slice(execute.indexOf('    case "SCROLL_UP", "SCROLL_DOWN":'), execute.indexOf('    case "PRESS":'));
-  assert.ok(execute.indexOf('page.targets[$0]') < execute.indexOf('    case "SCROLL_UP", "SCROLL_DOWN":'));
+  const proven = execute.indexOf('page.targets[$0]');
+  assert.ok(proven >= 0 && proven < execute.indexOf('    case "SCROLL_UP", "SCROLL_DOWN":'));
   assert.match(scroll, /scrollControls\(element\)/);
   assert.match(scroll, /perform\(button, kAXPressAction\)/);
   assert.doesNotMatch(source, /mainScrollArea|scrollWheelEvent/);

@@ -110,6 +110,12 @@ func act(_ arguments: Arguments) throws -> Int32 {
     guard (3...4).contains(arguments.positional.count) else { throw Usage("act needs <app> <fingerprint> <operation> [target]") }
     let (app, fingerprint, operation) = (arguments.positional[0], arguments.positional[1], arguments.positional[2])
     try ready()
+    if operation != "WAIT" {
+        do { try holdInput() } catch let error as BridgeError {
+            emit(["operation": operation, "outcome": "refused", "delivery": "not_delivered", "detail": error.message])
+            return 1
+        }
+    }
     let page = try observe(app)
     guard fingerprint.count >= 8, page.fingerprint.hasPrefix(fingerprint) else {
         emit(["outcome": "stale", "delivery": "not_delivered",

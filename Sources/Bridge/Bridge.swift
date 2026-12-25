@@ -93,7 +93,11 @@ func attr(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
     if metadataAttributes.contains(name) { return metadata(element).values[name] as CFTypeRef? }
     if let known = census?[element]?.values[name] { return known as CFTypeRef }
     // Values are read only once the secure metadata has cleared them.
-    if name == kAXValueAttribute, secureField(element) { return nil }
+    if name == kAXValueAttribute, secureField(element) {
+        // After the input, a field that no longer says what it is counts as unread, not as empty.
+        if census == nil, metadata(element).unreadSubrole { recordRead(.failure) }
+        return nil
+    }
     guard axReadFailure == nil else { return nil }
     var value: CFTypeRef?
     recordRead(AXUIElementCopyAttributeValue(element, name as CFString, &value))
@@ -284,9 +288,12 @@ func appElement(_ app: NSRunningApplication) -> AXUIElement {
 }
 
 /// The element the app itself considers focused, which is not necessarily the
-/// one just asked to take focus.
+/// one just asked to take focus. Asked live every time: it decides where keys land.
 func focusedElement(_ pid: pid_t) -> AXUIElement? {
-    attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
+    guard axReadFailure == nil else { return nil }
+    var focused: CFTypeRef?
+    recordRead(AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute as CFString, &focused))
+    return focused.map { $0 as! AXUIElement }
 }
 
 /// What a field holds, with the editor's own scaffolding removed.
@@ -1014,11 +1021,6 @@ func execute(_ action: Action, on page: Page, text: String?) throws -> [String: 
         throw BridgeError(message: "stale: the observed process restarted")
     }
     if screenLocked() { throw BridgeError(message: "screen is locked — no operation can reach the app") }
-    let lease = open("/private/tmp/open-computer-use-\(getuid()).lock", O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
-    guard lease >= 0 else { throw BridgeError(message: "could not open the input lease") }
-    defer { close(lease) }
-    guard flock(lease, LOCK_EX | LOCK_NB) == 0 else { throw BridgeError(message: "another agent is delivering input") }
-    defer { flock(lease, LOCK_UN) }
     dispatchProcess = (page.pid, page.instance)
     dispatchStarted = false
     defer { dispatchProcess = nil }
@@ -1090,7 +1092,8 @@ func executeAction(_ action: Action, on page: Page, app: NSRunningApplication, t
         }
         return ["detail": current, "mechanism": target.attribute]
     case "KEY_CHORD":
-        guard let key = action.key, editingKeys.contains(key) else { throw BridgeError(message: "unsupported field editing key") }
+        guard let key = action.key else { throw BridgeError(message: "KEY_CHORD needs a key") }
+        guard editingKeys.contains(key) else { throw BridgeError(message: "unsupported field editing key") }
         try focus(element, pid: pid)
         // Native selection also works when an inactive app has not validated Edit > Select All.
         if key == "cmd+a", !secure, settable(element, kAXSelectedTextRangeAttribute) {
@@ -1313,6 +1316,14 @@ package func observe(_ app: String, instance: String? = nil) throws -> Page {
                 targets: Dictionary(uniqueKeysWithValues: snap.elements.filter(\.identityProven).compactMap { item in
                     snap.targets[item.path].map { (item.path, $0.element) }
                 }))
+}
+
+/// Keep every other `act` out from before the observation it runs on until this command
+/// exits, which is when the kernel drops the lock.
+package func holdInput() throws {
+    let lease = open("/private/tmp/open-computer-use-\(getuid()).lock", O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+    guard lease >= 0 else { throw BridgeError(message: "could not open the input lease") }
+    guard flock(lease, LOCK_EX | LOCK_NB) == 0 else { throw BridgeError(message: "another agent is delivering input") }
 }
 
 /// Execute one action the caller chose from this page, the observation just made.
