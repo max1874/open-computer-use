@@ -504,7 +504,7 @@ private func fold(_ device: Device, to degrees: Double, within tolerance: Double
 
 /// What fails after input has gone out cannot say that nothing was sent.
 private func sent<T>(_ read: () throws -> T) throws -> T {
-    do { return try read() } catch {
+    do { return try read() } catch let error as BridgeError where error.delivery == .uncertain { throw error } catch {
         throw BridgeError(message: "the input was sent; then \((error as? BridgeError)?.message ?? "\(error)")", delivery: .uncertain)
     }
 }
