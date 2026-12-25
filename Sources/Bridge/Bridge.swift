@@ -32,71 +32,80 @@ func requireReadable() throws {
     }
 }
 
-func secureField(_ element: AXUIElement) -> Bool {
-    string(element, kAXSubroleAttribute) == "AXSecureTextField"
-        || string(element, kAXRoleAttribute) == "AXSecureTextField"
-        || bool(element, "AXProtectedContent") == true
-        || (editableRoles.contains(string(element, kAXRoleAttribute)) && attributeCache?[element]?.unreadSubrole == true)
+func secureField(_ element: AXUIElement) -> Bool { isSecure(metadata(element)) }
+
+func isSecure(_ node: NodeAttributes) -> Bool {
+    let role = node.values[kAXRoleAttribute] as? String ?? ""
+    return node.values[kAXSubroleAttribute] as? String == "AXSecureTextField" || role == "AXSecureTextField"
+        || node.values["AXProtectedContent"] as? Bool == true
+        || (editableRoles.contains(role) && node.unreadSubrole)
 }
 
-// Cached only during one observation. Values are fetched after secure metadata.
-let snapshotAttributes = [kAXRoleAttribute, kAXSubroleAttribute, "AXProtectedContent",
+let metadataAttributes = [kAXRoleAttribute, kAXSubroleAttribute, "AXProtectedContent",
     kAXTitleAttribute, kAXDescriptionAttribute, kAXIdentifierAttribute, kAXTitleUIElementAttribute,
     kAXPlaceholderValueAttribute, "AXHelp", kAXPositionAttribute, kAXSizeAttribute,
     kAXEnabledAttribute, kAXFocusedAttribute, kAXSelectedAttribute, kAXChildrenAttribute]
+/// Metadata some apps answer with a failure for a healthy control (SwiftUI toolbar
+/// buttons have no readable subrole). It stays unknown instead of failing the read.
+let optionalMetadata: Set<String> = [kAXIdentifierAttribute, kAXSubroleAttribute, kAXTitleUIElementAttribute, kAXDescriptionAttribute]
+
 struct NodeAttributes {
-    var values: [String: Any]
-    let unreadSubrole: Bool
-    let unreadName: Bool
-    let unreadIdentifier: Bool
+    var values: [String: Any] = [:]
+    var unreadSubrole = false
+    var unreadName = false
+    var unreadIdentifier = false
 }
-var attributeCache: [AXUIElement: NodeAttributes]?
+/// What the census read, kept until the first input is sent. The operation runs on the
+/// same answers its target was offered on; every read after the input asks the app again.
+var census: [AXUIElement: NodeAttributes]?
+
+/// The only reader of metadata, so observing and acting cannot judge a control differently.
+func metadata(_ element: AXUIElement) -> NodeAttributes {
+    if let known = census?[element] { return known }
+    var node = NodeAttributes()
+    guard axReadFailure == nil else { return node }
+    // SwiftUI can answer attributes absent from CopyAttributeNames (Calculator's digit labels).
+    var result: CFArray?
+    recordRead(AXUIElementCopyMultipleAttributeValues(element, metadataAttributes as CFArray, [], &result))
+    var unknown: Set<String> = []
+    for (key, value) in zip(metadataAttributes, result as? [Any] ?? []) {
+        if CFGetTypeID(value as CFTypeRef) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError {
+            var error = AXError.success
+            AXValueGetValue(value as! AXValue, .axError, &error)
+            if error == .failure, optionalMetadata.contains(key) { unknown.insert(key) } else { recordRead(error) }
+        } else {
+            node.values[key] = value
+        }
+    }
+    func named(_ key: String) -> Bool {
+        !(node.values[key] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    let hasTitle = named(kAXTitleAttribute) || subroleNames[node.values[kAXSubroleAttribute] as? String ?? ""] != nil
+    node.unreadSubrole = unknown.contains(kAXSubroleAttribute)
+    node.unreadName = !hasTitle && (unknown.contains(kAXDescriptionAttribute)
+        || (unknown.contains(kAXTitleUIElementAttribute) && !named(kAXDescriptionAttribute)))
+    node.unreadIdentifier = unknown.contains(kAXIdentifierAttribute)
+    census?[element] = node
+    return node
+}
 
 func attr(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
     guard axReadFailure == nil else { return nil }
-    if attributeCache != nil, attributeCache![element] == nil {
-        // SwiftUI can answer attributes absent from CopyAttributeNames (Calculator's digit labels).
-        let requested = snapshotAttributes
-        var result: CFArray?
-        recordRead(AXUIElementCopyMultipleAttributeValues(element, requested as CFArray, [], &result))
-        var values: [String: Any] = [:]
-        var unknown: Set<String> = []
-        if let array = result as? [Any] {
-            for (key, value) in zip(requested, array) {
-                if CFGetTypeID(value as CFTypeRef) == AXValueGetTypeID(),
-                    AXValueGetType(value as! AXValue) == .axError {
-                    var error = AXError.success
-                    AXValueGetValue(value as! AXValue, .axError, &error)
-                    if error == .failure, [kAXIdentifierAttribute, kAXSubroleAttribute, kAXTitleUIElementAttribute, kAXDescriptionAttribute].contains(key) {
-                        unknown.insert(key)
-                    } else { recordRead(error) }
-                } else {
-                    values[key] = value
-                }
-            }
+    if metadataAttributes.contains(name) { return metadata(element).values[name] as CFTypeRef? }
+    if let known = census?[element]?.values[name] { return known as CFTypeRef }
+    // Values are read only once the secure metadata has cleared them.
+    if name == kAXValueAttribute {
+        let node = metadata(element)
+        if isSecure(node) {
+            // After the input, a field that no longer says what it is counts as unread, not as empty.
+            if census == nil, node.unreadSubrole { recordRead(.failure) }
+            return nil
         }
-        let hasTitle = !(values[kAXTitleAttribute] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || subroleNames[values[kAXSubroleAttribute] as? String ?? ""] != nil
-        let hasDescription = !(values[kAXDescriptionAttribute] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        attributeCache![element] = NodeAttributes(values: values,
-            unreadSubrole: unknown.contains(kAXSubroleAttribute),
-            unreadName: !hasTitle && (unknown.contains(kAXDescriptionAttribute)
-                || (unknown.contains(kAXTitleUIElementAttribute) && !hasDescription)),
-            unreadIdentifier: unknown.contains(kAXIdentifierAttribute))
     }
-    if let value = attributeCache?[element]?.values[name] { return value as CFTypeRef }
-    if attributeCache != nil, snapshotAttributes.contains(name) { return nil }
-    if name == kAXValueAttribute, secureField(element) { return nil }
     guard axReadFailure == nil else { return nil }
     var value: CFTypeRef?
-    let status = AXUIElementCopyAttributeValue(element, name as CFString, &value)
-    // Match the census's optional-metadata handling. An unread diagnostic name
-    // cannot erase a role/ID already proved by that census. Subrole stays fatal
-    // here so an unknown editable security classification cannot fail open.
-    if status != .failure || ![kAXIdentifierAttribute, kAXTitleUIElementAttribute, kAXDescriptionAttribute].contains(name) {
-        recordRead(status)
-    }
-    if attributeCache != nil, let value { attributeCache![element]?.values[name] = value }
+    recordRead(AXUIElementCopyAttributeValue(element, name as CFString, &value))
+    if let value { census?[element]?.values[name] = value }
     return value
 }
 
@@ -137,7 +146,7 @@ func settable(_ element: AXUIElement, _ name: String) -> Bool {
     return flag.boolValue
 }
 
-/// A one-line human description, reused as the staleness guard for a path.
+/// A one-line human description for an outcome.
 func describe(_ element: AXUIElement) -> String {
     let role = string(element, kAXRoleAttribute)
     let title = string(element, kAXTitleAttribute)
@@ -200,8 +209,7 @@ func mutationError(_ result: AXError, _ message: String) -> BridgeError {
 
 func perform(_ element: AXUIElement, _ action: String) throws {
     try requireReadable()
-    try requireProcess()
-    dispatchStarted = true
+    try startInput()
     AXUIElementSetMessagingTimeout(element, axWriteTimeout)
     defer { AXUIElementSetMessagingTimeout(element, 0) }
     let result = AXUIElementPerformAction(element, action as CFString)
@@ -210,8 +218,7 @@ func perform(_ element: AXUIElement, _ action: String) throws {
 
 func setAttribute(_ element: AXUIElement, _ name: String, _ value: CFTypeRef) throws -> AXError {
     try requireReadable()
-    try requireProcess()
-    dispatchStarted = true
+    try startInput()
     AXUIElementSetMessagingTimeout(element, axWriteTimeout)
     defer { AXUIElementSetMessagingTimeout(element, 0) }
     return AXUIElementSetAttributeValue(element, name as CFString, value)
@@ -238,9 +245,15 @@ func requireProcess() throws {
     }
 }
 
-func post(_ event: CGEvent, pid: pid_t) throws {
+/// The last step before any input. What the census read describes the app before it.
+func startInput() throws {
     try requireProcess()
     dispatchStarted = true
+    census = nil
+}
+
+func post(_ event: CGEvent, pid: pid_t) throws {
+    try startInput()
     event.postToPid(pid)
 }
 
@@ -255,22 +268,7 @@ struct ObservedTarget {
     let element: AXUIElement
     let surface: AXUIElement
     let identity: TargetIdentity
-    /// The identifier read failed, so "" may hide any identifier. An identifier the
-    /// app reports as absent is a fact: such a node is not the one carrying an ID.
-    let identifierUnread: Bool
-
-    func couldMatch(_ other: ObservedTarget) -> Bool {
-        identity.role == other.identity.role && identity.label == other.identity.label
-            && (identity.identifier.isEmpty || identity.identifier == other.identity.identifier || other.identifierUnread)
-    }
 }
-
-struct Observation {
-    let instance: String
-    let targets: [String: ObservedTarget]
-    let proven: Set<String>
-}
-var observations: [String: Observation] = [:]
 
 func runningApp(_ query: String) throws -> NSRunningApplication {
     let lower = query.lowercased()
@@ -294,9 +292,12 @@ func appElement(_ app: NSRunningApplication) -> AXUIElement {
 }
 
 /// The element the app itself considers focused, which is not necessarily the
-/// one just asked to take focus.
+/// one just asked to take focus. Asked live every time: it decides where keys land.
 func focusedElement(_ pid: pid_t) -> AXUIElement? {
-    attr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
+    guard axReadFailure == nil else { return nil }
+    var focused: CFTypeRef?
+    recordRead(AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute as CFString, &focused))
+    return focused.map { $0 as! AXUIElement }
 }
 
 /// What a field holds, with the editor's own scaffolding removed.
@@ -556,7 +557,6 @@ struct Snapshot {
     var truncations: [[String: Any]]
     var complete: Bool
     var nodesObserved: Int
-    var unprovenRoles: [AXUIElement: Set<String>]
 }
 
 final class Walker {
@@ -608,16 +608,17 @@ final class Walker {
             name = string(element, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let identity = TargetIdentity(role: role, identifier: string(element, kAXIdentifierAttribute), label: name)
-        if attributeCache?[element]?.unreadName == true { unknownNames[scopePath, default: []].insert(role) }
+        if metadata(element).unreadName { unknownNames[scopePath, default: []].insert(role) }
         counts[scopePath, default: [:]][identity, default: 0] += 1
-        let identifierUnread = identity.identifier.isEmpty && attributeCache?[element]?.unreadIdentifier == true
-        if identifierUnread {
+        // A failed read may hide any identifier. One the app reports as absent is a
+        // fact: that node is not the one carrying an identifier.
+        if identity.identifier.isEmpty, metadata(element).unreadIdentifier {
             unreadIDs[scopePath, default: []].insert(identity.unnamedID)
         } else if !identity.identifier.isEmpty {
             counts[scopePath, default: [:]][identity.unnamedID, default: 0] += 1
         }
         if let scope {
-            targets[path] = ObservedTarget(element: element, surface: scope, identity: identity, identifierUnread: identifierUnread)
+            targets[path] = ObservedTarget(element: element, surface: scope, identity: identity)
         }
         // Offscreen and zero-size elements do not fill the model's context.
         let visible = rect.width > 0 && rect.height > 0 && (depth == 0 || rect.intersects(bounds))
@@ -758,8 +759,7 @@ func snapshot(app query: String, windowIndex: Int?, includeMenus: Bool, limit: I
     if screenLocked() { throw BridgeError(message: "screen is locked") }
     let app = try runningApp(query)
     let instance = try processInstance(app.processIdentifier)
-    attributeCache = [:]
-    defer { attributeCache = nil }
+    census = [:]
     let root = appElement(app)
     let pool = children(root)
     var surfaces: [(element: AXUIElement, path: String)] = []
@@ -844,39 +844,7 @@ func snapshot(app query: String, windowIndex: Int?, includeMenus: Bool, limit: I
         window: title, windowFrame: frame(first.element), elements: walker.elements, menus: menus, text: text,
         fingerprint: digest(material), truncated: walker.truncated, active: active, instance: instance,
         targets: walker.targets, surfaces: windows, truncations: walker.truncations,
-        complete: walker.complete, nodesObserved: walker.seen.count,
-        unprovenRoles: Dictionary(uniqueKeysWithValues: surfaces.map { ($0.element, competingRoles[$0.path, default: []]) }))
-}
-
-/// Keep the references of one snapshot that `act` may use, under a new token.
-func register(_ snap: Snapshot) -> String {
-    let token = UUID().uuidString
-    let published = Set(snap.elements.map { $0.path } + snap.surfaces.compactMap { $0["path"] as? String })
-    observations[token] = Observation(instance: snap.instance, targets: snap.targets.filter { published.contains($0.key) },
-        proven: Set(snap.elements.filter { $0.identityProven }.map { $0.path }))
-    return token
-}
-
-func observedTarget(_ request: [String: Any], app: NSRunningApplication) throws -> ObservedTarget {
-    guard let token = request["observation"] as? String, let old = observations[token],
-        let path = request["path"] as? String, old.proven.contains(path), let target = old.targets[path] else {
-        throw BridgeError(message: "stale: a proven observed element reference is required")
-    }
-    guard try processInstance(app.processIdentifier) == old.instance else {
-        throw BridgeError(message: "stale: the observed process restarted")
-    }
-    let live = try snapshot(app: String(app.processIdentifier), windowIndex: nil, includeMenus: false,
-                            limit: 250, maxDepth: DEFAULT_MAX_DEPTH)
-    guard live.complete else { throw BridgeError(message: "stale: the identity census is incomplete") }
-    guard !(live.unprovenRoles[target.surface] ?? []).contains(target.identity.role) else {
-        throw BridgeError(message: "stale: a competing target's name could not be read")
-    }
-    let matches = live.targets.values.filter { CFEqual($0.surface, target.surface) && target.couldMatch($0) }
-    guard matches.count == 1, let match = matches.first,
-        target.identity.identifier.isEmpty || target.identity.identifier == match.identity.identifier else {
-        throw BridgeError(message: "stale: the target is missing or ambiguous")
-    }
-    return match
+        complete: walker.complete, nodesObserved: walker.seen.count)
 }
 
 // MARK: - Execution
@@ -1065,9 +1033,6 @@ func pressMenuPath(_ app: NSRunningApplication, _ path: String) throws -> String
     return describe(element)
 }
 
-/// Execute one operation. The guard is scoped on purpose: the element at the
-/// path must still be the element the decision was made about. Unrelated parts
-/// of the window are allowed to have changed.
 func focusFacts(_ before: pid_t, _ app: NSRunningApplication) -> [String: Any] {
     let after = frontmostPID()
     return [
@@ -1078,31 +1043,17 @@ func focusFacts(_ before: pid_t, _ app: NSRunningApplication) -> [String: Any] {
     ]
 }
 
-func execute(_ request: [String: Any]) throws -> [String: Any] {
-    guard let appName = request["app"] as? String, let op = request["op"] as? String else {
-        throw BridgeError(message: "act needs app and op")
-    }
-    guard ["PRESS", "CLICK", "TYPE_TEXT", "PASTE_TEXT", "SELECT_TEXT", "KEY_CHORD",
-           "SELECT", "MENU", "KEY", "SCROLL_UP", "SCROLL_DOWN"].contains(op) else {
-        throw BridgeError(message: "unsupported background operation \(op)")
-    }
-    let app = try runningApp(appName)
-    let pid = app.processIdentifier
-    let instance = try processInstance(pid)
-    if let expected = request["process_instance"] as? String, expected != instance {
+func execute(_ action: Action, on page: Page, text: String?) throws -> [String: Any] {
+    guard let app = NSRunningApplication(processIdentifier: page.pid), try processInstance(page.pid) == page.instance else {
         throw BridgeError(message: "stale: the observed process restarted")
     }
-    let lease = open("/private/tmp/open-computer-use-\(getuid()).lock", O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
-    guard lease >= 0 else { throw BridgeError(message: "could not open the input lease") }
-    defer { close(lease) }
-    guard flock(lease, LOCK_EX | LOCK_NB) == 0 else { throw BridgeError(message: "another agent is delivering input") }
-    defer { flock(lease, LOCK_UN) }
-    dispatchProcess = (pid, instance)
+    if screenLocked() { throw BridgeError(message: "screen is locked — no operation can reach the app") }
+    dispatchProcess = (page.pid, page.instance)
     dispatchStarted = false
     defer { dispatchProcess = nil }
     let before = frontmostPID()
     do {
-        let result = try executeAction(request, app: app, op: op)
+        let result = try executeAction(action, on: page, app: app, text: text)
         try requireProcess()
         return result.merging(focusFacts(before, app)) { _, fact in fact }
     } catch var error as BridgeError {
@@ -1111,83 +1062,35 @@ func execute(_ request: [String: Any]) throws -> [String: Any] {
     }
 }
 
-func executeAction(_ request: [String: Any], app: NSRunningApplication, op: String) throws -> [String: Any] {
-    let pid = app.processIdentifier
-    if screenLocked() { throw BridgeError(message: "screen is locked — no operation can reach the app") }
+func executeAction(_ action: Action, on page: Page, app: NSRunningApplication, text: String?) throws -> [String: Any] {
+    let pid = page.pid
     // Menu titles and enabled states are revalidated by the app itself; any
     // operation can change them ("Make Rich Text" becomes "Make Plain Text").
     menuCache[pid] = nil
 
-    if op == "MENU" {
-        guard let path = request["menu"] as? String else { throw BridgeError(message: "MENU needs a menu path") }
+    if action.op == "MENU" {
+        guard let path = action.menu else { throw BridgeError(message: "MENU needs a menu path") }
         return ["ok": true, "detail": try pressMenuPath(app, path), "mechanism": "AXPress(menu)"]
     }
-    if op == "KEY" {
-        guard let combo = request["key"] as? String else { throw BridgeError(message: "KEY needs a combo") }
-        guard ["return", "esc"].contains(combo.lowercased()) else {
+    if action.op == "KEY" {
+        guard let key = action.key, ["return", "esc"].contains(key) else {
             throw BridgeError(message: "only Return and Escape are available as untargeted keys")
         }
-        try pressKey(combo, pid: pid)
-        return ["ok": true, "detail": "key \(combo)", "mechanism": "CGEvent→pid"]
+        try pressKey(key, pid: pid)
+        return ["ok": true, "detail": "key \(key)", "mechanism": "CGEvent→pid"]
     }
-    guard let path = request["path"] as? String else { throw BridgeError(message: "\(op) needs an element path") }
-    let target = try observedTarget(request, app: app)
-    let element = target.element
+    // The table offers an operation only on a target this same census proved, so
+    // nothing about the target is judged a second time here.
+    guard let element = action.path.flatMap({ page.targets[$0] }) else {
+        throw BridgeError(message: "stale: a proven observed element is required")
+    }
     let secure = secureField(element)
-    try requireReadable()
-    if let expected = request["expect_secure"] as? Bool, expected != secure {
-        throw BridgeError(message: "stale: the field's secure status changed; observe again")
-    }
     let current = describe(element)
-    // A label alone does not identify a control: a list that reordered can put
-    // a different row with the same name under the same path. Role and
-    // AXIdentifier are what actually pin it down, when the app supplies them.
-    if let wantRole = request["expect_role"] as? String, !wantRole.isEmpty {
-        let actual = string(element, kAXRoleAttribute)
-        if actual != wantRole {
-            throw BridgeError(message: "stale: \(path) was a \(wantRole) and is now a \(actual)")
-        }
-    }
-    if let wantID = request["expect_id"] as? String, !wantID.isEmpty {
-        let actual = string(element, kAXIdentifierAttribute)
-        if actual != wantID {
-            throw BridgeError(
-                message: "stale: \(path) had identifier \"\(wantID)\" and now has "
-                    + (actual.isEmpty ? "none" : "\"\(actual)\""))
-        }
-    }
-    if let expect = request["expect"] as? String, !expect.isEmpty {
-        // Trees shift between observing and acting; a stale path presses the
-        // wrong thing. Refuse rather than guess.
-        //
-        // The guard has to be able to see the name the model was shown. It
-        // compared against `describe`, which reads title, description and
-        // value — while the table names an element from the placeholder or a
-        // neighbouring label as well. A search field named by its placeholder
-        // therefore failed its own identity check the moment it took focus and
-        // the placeholder stopped being reported: in Music every TYPE_TEXT
-        // aimed at the find field was refused as stale, 79 times in a row, for
-        // a field that was exactly where it had always been.
-        let hay = (current + " " + target.identity.label).lowercased()
-        let needle = expect.lowercased()
-        if !hay.contains(needle) {
-            throw BridgeError(message: "stale: \(path) is now \(current), which no longer mentions \"\(expect)\"")
-        }
-    }
-    guard bool(element, kAXEnabledAttribute) ?? true else {
-        throw BridgeError(message: "\(current) is disabled")
-    }
-
-    if ["TYPE_TEXT", "PASTE_TEXT", "SELECT_TEXT", "KEY_CHORD"].contains(op),
-        !textEditor(element, role: string(element, kAXRoleAttribute), surface: target.surface) {
-        throw BridgeError(message: "target is not a supported window text editor")
-    }
     try requireReadable()
 
-    switch op {
+    switch action.op {
     case "SCROLL_UP", "SCROLL_DOWN":
-        guard string(element, kAXRoleAttribute) == kAXScrollAreaRole,
-              let controls = scrollControls(element), let button = controls.buttons[op] else {
+        guard let controls = scrollControls(element), let button = controls.buttons[action.op] else {
             throw BridgeError(message: "the observed area has no native page control for this direction")
         }
         try perform(button, kAXPressAction)
@@ -1195,14 +1098,6 @@ func executeAction(_ request: [String: Any], app: NSRunningApplication, op: Stri
         return ["detail": current, "mechanism": "AXPress(scrollbar page)",
                 "verified": actual.map { $0 != controls.position } ?? false]
     case "PRESS":
-        let role = string(element, kAXRoleAttribute)
-        guard role != kAXPopUpButtonRole, role != "AXMenuButton" else {
-            throw BridgeError(message: "opening this menu can activate the app; background execution refused")
-        }
-        let available = actionNames(element)
-        guard available.contains(kAXPressAction) else {
-            throw BridgeError(message: "\(current) offers no AXPress; it has \(available)")
-        }
         let checkedBefore = checkableRoles.contains(string(element, kAXRoleAttribute))
             ? attr(element, kAXValueAttribute) as? NSNumber : nil
         try perform(element, kAXPressAction)
@@ -1224,7 +1119,7 @@ func executeAction(_ request: [String: Any], app: NSRunningApplication, op: Stri
         }
         return ["detail": current, "mechanism": target.attribute]
     case "KEY_CHORD":
-        guard let key = request["key"] as? String else { throw BridgeError(message: "KEY_CHORD needs a key") }
+        guard let key = action.key else { throw BridgeError(message: "KEY_CHORD needs a key") }
         guard editingKeys.contains(key) else { throw BridgeError(message: "unsupported field editing key") }
         // Native selection also works in the background, where Edit > Select All does not.
         if key == "cmd+a", !secure, settable(element, kAXSelectedTextRangeAttribute) {
@@ -1235,13 +1130,13 @@ func executeAction(_ request: [String: Any], app: NSRunningApplication, op: Stri
         try pressKey(key, pid: pid)
         return ["detail": "key delivered to observed field", "mechanism": "CGEvent→pid"]
     case "SELECT_TEXT":
-        guard !secure, let start = request["start"] as? Int, let length = request["length"] as? Int,
+        guard !secure, let start = action.start, let length = action.length,
             start >= 0, length >= 0 else { throw BridgeError(message: "SELECT_TEXT needs a nonnegative UTF-16 range") }
         let value = string(element, kAXValueAttribute) as NSString
         guard start <= value.length, length <= value.length-start else { throw BridgeError(message: "the selection leaves the text") }
         return try selectText(element, start: start, length: length, pid: pid)
     case "PASTE_TEXT":
-        guard let text = request["text"] as? String else { throw BridgeError(message: "PASTE_TEXT needs text") }
+        guard let text else { throw BridgeError(message: "PASTE_TEXT needs text") }
         let before = secure ? "" : string(element, kAXValueAttribute)
         let range = secure ? nil : textRange(element)
         var expected: String?
@@ -1251,10 +1146,11 @@ func executeAction(_ request: [String: Any], app: NSRunningApplication, op: Stri
         }
         let mechanism = try pasteText(text, into: element, pid: pid)
         sleepMs(40)
-        let verified = expected.map { $0 == string(element, kAXValueAttribute) } ?? false
+        let after = string(element, kAXValueAttribute)
+        let verified = axReadFailure == nil && after == expected
         return ["detail": "text insertion delivered", "mechanism": mechanism, "verified": verified]
     case "TYPE_TEXT":
-        guard let text = request["text"] as? String else { throw BridgeError(message: "TYPE_TEXT needs text") }
+        guard let text else { throw BridgeError(message: "TYPE_TEXT needs text") }
         let wanted = withoutScaffolding(text)
         try requireReadable()
         var focused = AXError.failure
@@ -1367,15 +1263,12 @@ func executeAction(_ request: [String: Any], app: NSRunningApplication, op: Stri
             throw BridgeError(message: error.message, delivery: delivered ? .deliveredUnverified : error.delivery)
         }
     case "SELECT":
-        guard let choice = request["option"] as? Int else { throw BridgeError(message: "SELECT needs an option") }
+        guard let option = action.option else { throw BridgeError(message: "SELECT needs an option") }
         var pool = children(element)
         if pool.count == 1, string(pool[0], kAXRoleAttribute) == kAXMenuRole { pool = children(pool[0]) }
-        guard choice >= 0, choice < pool.count else { throw BridgeError(message: "option \(choice) is gone; re-observe") }
-        let item = pool[choice]
+        guard pool.indices.contains(option.child) else { throw BridgeError(message: "stale: the observed option is gone") }
+        let item = pool[option.child]
         let choiceTitle = string(item, kAXTitleAttribute)
-        guard let expected = request["option_label"] as? String, choiceTitle == expected else {
-            throw BridgeError(message: "stale: the observed menu option changed")
-        }
         if string(element, kAXValueAttribute) == choiceTitle {
             return ["detail": "the popup already has this choice", "mechanism": "read-back",
                     "verified": true, "disposition": Delivery.notDelivered.disposition]
@@ -1390,7 +1283,7 @@ func executeAction(_ request: [String: Any], app: NSRunningApplication, op: Stri
         }
         return ["ok": true, "detail": "popup choice delivered", "mechanism": "AXPress(option)", "verified": verified]
     default:
-        throw BridgeError(message: "unknown operation \(op)")
+        throw BridgeError(message: "unsupported background operation \(action.op)")
     }
 }
 
@@ -1415,7 +1308,7 @@ func statusJSON() -> [String: Any] {
     ]
 }
 
-/// One observed window, and the token that names the references `act` may use.
+/// One observed window, and the proven elements `act` may use in it.
 package struct Page {
     package let app: String
     package let bundle: String
@@ -1431,14 +1324,13 @@ package struct Page {
     package let windows: Int
     package let text: String
     package let instance: String
-    package let observation: String
+    let pid: pid_t
+    let targets: [String: AXUIElement]
 }
 
-/// Each entry point starts clean: one command is one observation or one operation.
 func begin() {
     AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), axReadTimeout)
     axReadFailure = nil
-    dispatchStarted = false
 }
 
 /// Observe the app; with `instance`, refuse if the process is no longer the one observed before.
@@ -1452,14 +1344,25 @@ package func observe(_ app: String, instance: String? = nil) throws -> Page {
                 fingerprint: snap.fingerprint, complete: snap.complete, truncated: snap.truncated,
                 truncations: snap.truncations, elements: snap.elements, menus: snap.menus,
                 backgroundClicks: backgroundClickIndices(snap), windows: snap.surfaces.count, text: snap.text,
-                instance: snap.instance, observation: register(snap))
+                instance: snap.instance, pid: snap.pid,
+                targets: Dictionary(uniqueKeysWithValues: snap.elements.filter(\.identityProven).compactMap { item in
+                    snap.targets[item.path].map { (item.path, $0.element) }
+                }))
 }
 
-/// Execute one request against an observation made by this process.
-package func act(_ request: [String: Any]) -> Result<[String: Any], BridgeError> {
+/// Keep every other `act` out from before the observation it runs on until this command
+/// exits, which is when the kernel drops the lock.
+package func holdInput() throws {
+    let lease = open("/private/tmp/open-computer-use-\(getuid()).lock", O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+    guard lease >= 0 else { throw BridgeError(message: "could not open the input lease") }
+    guard flock(lease, LOCK_EX | LOCK_NB) == 0 else { throw BridgeError(message: "another agent is delivering input") }
+}
+
+/// Execute one action the caller chose from this page, the observation just made.
+package func act(_ action: Action, on page: Page, text: String?) -> Result<[String: Any], BridgeError> {
     begin()
     do {
-        var result = try execute(request)
+        var result = try execute(action, on: page, text: text)
         if result["disposition"] == nil {
             result["disposition"] = (result["verified"] as? Bool == true ? Delivery.deliveredVerified
                                      : .deliveredUnverified).disposition

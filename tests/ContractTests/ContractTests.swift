@@ -69,7 +69,6 @@ final class ChoiceContracts: XCTestCase {
         XCTAssertNil(table.controls["SCROLL_DOWN"])
         let action = try decide("SCROLL_DOWN", "e1")
         XCTAssertEqual(action.path, "0.sidebar")
-        XCTAssertEqual(action.expectRole, "AXScrollArea")
         XCTAssertThrowsError(try decide("SCROLL_DOWN", "e3"))
         XCTAssertThrowsError(try decide("SCROLL_UP", "e1"))
     }
