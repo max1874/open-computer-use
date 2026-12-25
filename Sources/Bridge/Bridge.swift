@@ -736,6 +736,20 @@ func digest(_ text: String) -> String {
     SHA256.hash(data: Data(text.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
 }
 
+/// Electron keeps most of its window out of the accessibility tree until an assistive app
+/// asks for it (electronjs.org/docs/latest/tutorial/accessibility). The app never says that
+/// it has been asked, so a file per app process remembers it: Slack takes 2 s to build the
+/// tree, and only the first observation after the app starts should wait for that.
+func exposeElectron(_ app: NSRunningApplication, instance: String) {
+    guard let framework = app.bundleURL?.appendingPathComponent("Contents/Frameworks/Electron Framework.framework"),
+        FileManager.default.fileExists(atPath: framework.path),
+        AXUIElementSetAttributeValue(appElement(app), "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success else { return }
+    let asked = open("/private/tmp/open-computer-use-\(getuid())-electron-\(instance)", O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+    guard asked >= 0 else { return }
+    close(asked)
+    sleepMs(3000)
+}
+
 /// How far down to walk before giving up on a branch.
 ///
 /// This is the difference between seeing an app and not seeing it. A native
@@ -759,6 +773,7 @@ func snapshot(app query: String, windowIndex: Int?, includeMenus: Bool, limit: I
     if screenLocked() { throw BridgeError(message: "screen is locked") }
     let app = try runningApp(query)
     let instance = try processInstance(app.processIdentifier)
+    exposeElectron(app, instance: instance)
     census = [:]
     let root = appElement(app)
     let pool = children(root)
