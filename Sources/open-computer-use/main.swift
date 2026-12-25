@@ -106,29 +106,6 @@ func show(_ page: Page, text: Bool = false) {
     show(header, table(page), menus: page.menus, text: text ? page.text : nil)
 }
 
-/// The bridge request for one action, carrying the identity it must still find.
-func request(_ action: Action, app: String, on page: Page, text: String?) -> [String: Any] {
-    // The caller's own query: a pid or bundle id may be what tells two same-named apps apart.
-    var request: [String: Any] = ["app": app, "op": action.op, "process_instance": page.instance,
-                                  "observation": page.observation]
-    if let path = action.path {
-        request["path"] = path
-        for (key, value) in [("expect", action.expect), ("expect_role", action.expectRole), ("expect_id", action.expectID)]
-        where !value.isEmpty { request[key] = value }
-    }
-    if let secure = action.secure { request["expect_secure"] = secure }
-    if let menu = action.menu { request["menu"] = menu }
-    if let option = action.option {
-        request["option"] = option.child
-        request["option_label"] = option.label
-    }
-    if let key = action.key { request["key"] = key }
-    if let start = action.start { request["start"] = start }
-    if let length = action.length { request["length"] = length }
-    if let text, textOperations.contains(action.operation) { request["text"] = text }
-    return request
-}
-
 func act(_ arguments: Arguments) throws -> Int32 {
     guard (3...4).contains(arguments.positional.count) else { throw Usage("act needs <app> <fingerprint> <operation> [target]") }
     let (app, fingerprint, operation) = (arguments.positional[0], arguments.positional[1], arguments.positional[2])
@@ -158,7 +135,7 @@ func act(_ arguments: Arguments) throws -> Int32 {
         let refusal = machineWideRefusal(bundle: page.bundle, app: page.app, operation: operation,
                                          allowed: arguments.flags.contains("--machine-wide"))
         let result: Result<[String: Any], BridgeError> = refusal.map { .failure($0) }
-            ?? Bridge.act(request(action, app: app, on: page, text: text))
+            ?? Bridge.act(action, on: page, text: textOperations.contains(operation) ? text : nil)
         if case .success = result { usleep(useconds_t(settleMilliseconds(operation) * 1000)) }
         (line, code) = outcome(result)
     }

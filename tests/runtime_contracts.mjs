@@ -82,12 +82,24 @@ test('fallback input reaches only the shot window on top, then restores pointer 
 });
 
 test('only an unread identifier can stand in for a present one', () => {
-  assert.match(source, /unreadIdentifier: unknown\.contains\(kAXIdentifierAttribute\)/);
+  assert.match(source, /node\.unreadIdentifier = unknown\.contains\(kAXIdentifierAttribute\)/);
   const walk = source.slice(source.indexOf('func walk('), source.indexOf('// Offscreen and zero-size'));
-  assert.match(walk, /identity\.identifier\.isEmpty && attributeCache\?\[element\]\?\.unreadIdentifier == true/);
-  assert.match(walk, /if identifierUnread \{\s*unreadIDs/);
-  const match = source.slice(source.indexOf('func couldMatch('), source.indexOf('func runningApp('));
-  assert.match(match, /identity\.identifier\.isEmpty \|\| identity\.identifier == other\.identity\.identifier \|\| other\.identifierUnread/);
+  assert.match(walk, /if identity\.identifier\.isEmpty, metadata\(element\)\.unreadIdentifier \{\s*unreadIDs/);
+});
+
+test('observing and acting read a control through one rule', () => {
+  // A SwiftUI toolbar button has no readable subrole. The table offered it and a second
+  // reader in the executor then refused it, on every press (2026-12-21).
+  assert.equal(source.match(/AXUIElementCopyMultipleAttributeValues\(/g).length, 1);
+  assert.equal(source.match(/AXUIElementCopyAttributeValue\(element, /g).length, 1);
+  assert.match(source, /optionalMetadata: Set<String> = \[[^\]]*kAXSubroleAttribute/);
+  const act = source.slice(source.indexOf('func execute('), source.indexOf('// MARK: - Entry points'));
+  assert.doesNotMatch(act, /snapshot\(/);
+  // Only proven elements reach the executor, and the census ends where input starts.
+  assert.match(source, /targets: Dictionary\(uniqueKeysWithValues: snap\.elements\.filter\(\\\.identityProven\)/);
+  assert.match(act, /action\.path\.flatMap\(\{ page\.targets\[\$0\] \}\)/);
+  const start = source.slice(source.indexOf('func startInput('), source.indexOf('func post('));
+  assert.ok(start.indexOf('try requireProcess()') < start.indexOf('census = nil'));
 });
 
 test('native row clicks cannot fall through to a physical pointer route', () => {
@@ -104,23 +116,18 @@ test('all editing keys stay inside the native field-command whitelist', () => {
   assert.doesNotMatch(field, /cmd\+tab|cmd\+q/);
 });
 
-test('editing requires a window editor at publication and delivery', () => {
+test('editing requires a window editor', () => {
   const editor = source.slice(source.indexOf('func textEditor('), source.indexOf('let checkableRoles'));
   assert.match(editor, /filename\(of: element, role: role\)\.isEmpty/);
   assert.match(editor, /kAXWindowRole/);
   const operations = source.slice(source.indexOf('func operations('), source.indexOf('func backgroundClickTarget('));
   assert.match(operations, /if textEditor\(element, role: role, surface: surface\)/);
-  const execute = source.slice(source.indexOf('func executeAction('), source.indexOf('    case "PRESS":'));
-  assert.match(execute, /\["TYPE_TEXT", "PASTE_TEXT", "SELECT_TEXT", "KEY_CHORD"\]/);
-  assert.match(execute, /!textEditor\(element, role: string\(element, kAXRoleAttribute\), surface: target.surface\)/);
-  assert.match(execute, /throw BridgeError\(message: "target is not a supported window text editor"\)/);
 });
 
 test('scrolling uses a proven observed area and native vertical page controls', () => {
   const execute = source.slice(source.indexOf('func executeAction('));
   const scroll = execute.slice(execute.indexOf('    case "SCROLL_UP", "SCROLL_DOWN":'), execute.indexOf('    case "PRESS":'));
-  assert.ok(execute.indexOf('try observedTarget(request, app: app)') < execute.indexOf('    case "SCROLL_UP", "SCROLL_DOWN":'));
-  assert.match(scroll, /kAXScrollAreaRole/);
+  assert.ok(execute.indexOf('page.targets[$0]') < execute.indexOf('    case "SCROLL_UP", "SCROLL_DOWN":'));
   assert.match(scroll, /scrollControls\(element\)/);
   assert.match(scroll, /perform\(button, kAXPressAction\)/);
   assert.doesNotMatch(source, /mainScrollArea|scrollWheelEvent/);

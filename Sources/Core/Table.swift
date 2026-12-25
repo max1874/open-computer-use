@@ -72,16 +72,12 @@ package struct MenuEntry {
     }
 }
 
-/// One chosen operation, carrying the identity that must still hold when it runs.
+/// One chosen operation and the observed element it runs on.
 package struct Action {
     package let operation: String
     package var op: String
     package var label: String
     package var path: String?
-    package var expect = ""
-    package var expectRole = ""
-    package var expectID = ""
-    package var secure: Bool?
     package var menu: String?
     package var option: Option?
     package var key: String?
@@ -170,24 +166,19 @@ package func actionSpace(_ elements: [Element], menus: [MenuEntry] = [], backgro
         let name = source.label.isEmpty ? role : source.label
         var operations = source.operations
         var options: JSON?
-        let identity = Action(operation: "", op: "", label: name, expect: source.label.isEmpty ? source.role : source.label,
-                              expectRole: source.role, expectID: source.identifier, secure: source.secure)
         for operation in source.operations {
             if operation == "SELECT" {
                 guard !source.options.isEmpty else { operations.removeAll { $0 == "SELECT" }; continue }
                 var shown = JSON()
                 for option in source.options {
-                    var action = identity.with(operation: "SELECT", label: "\(name) → \(option.label)")
-                    action.path = source.path
-                    action.option = option
-                    table.targets["SELECT", default: [:]]["e" + option.index] = action
+                    table.targets["SELECT", default: [:]]["e" + option.index] = Action(
+                        operation: "SELECT", op: "SELECT", label: "\(name) → \(option.label)", path: source.path, option: option)
                     shown["e" + option.index] = option.label
                 }
                 options = shown
             } else {
-                var action = identity.with(operation: operation, label: name)
-                action.path = source.path
-                table.targets[operation, default: [:]][index] = action
+                table.targets[operation, default: [:]][index] = Action(operation: operation, op: operation, label: name,
+                                                                       path: source.path)
             }
         }
         // No invented label: a hundred anonymous containers all called "Group"
@@ -212,13 +203,6 @@ package func actionSpace(_ elements: [Element], menus: [MenuEntry] = [], backgro
                                                                  menu: item.path)
     }
     return table
-}
-
-extension Action {
-    func with(operation: String, label: String) -> Action {
-        Action(operation: operation, op: operation, label: label, path: path, expect: expect,
-               expectRole: expectRole, expectID: expectID, secure: secure)
-    }
 }
 
 /// What the caller named, built only from what this observation offers.
