@@ -14,7 +14,7 @@ The command line was Python over a long-lived Swift bridge process until 2026-12
 
 ## Delivery boundary
 
-The native bridge has no app-activation, mouse-event or screenshot entry point. Retired operations are rejected before dispatch. `CLICK` can only use the captured element's native row-selection capability. A missing capability is a refusal, never permission to use HID. Dragging is outside scope.
+The native bridge has no mouse-event or screenshot entry point, and no operation that activates an app. Retired operations are rejected before dispatch. `CLICK` can only use the captured element's native row-selection capability. A missing capability is a refusal, never permission to use HID. Dragging is outside scope.
 
 ## Visual fallback
 
@@ -44,7 +44,7 @@ File-name fields identified by native `AXFilename` are item labels: they are nam
 
 App-local field focus and selection remain necessary for editing. Keyboard events are addressed to the process and restricted to the existing editing operations. Opening popup/menu buttons is withheld because AppKit can activate the app to show the menu. Already-open menus remain observable. Menu-bar commands are offered only when the target is already active; it is never activated to obtain them.
 
-Native actions can themselves affect focus. Endpoint `took_focus` facts are diagnostic samples, not a continuous guarantee. Acceptance observes macOS activation events independently over the entire task, and reads the resulting application state independently of the caller's own verdict. A transient focus steal fails, even if focus returns before the action reply. A focus fact already returned by input must survive a failed post-action observation.
+Native actions can themselves affect focus: pressing Rex's Command Palette brought Rex forward twice on 2026-12-09, and a key the user was typing landed in it. `watchingFocus` therefore runs each operation on its own thread while the main run loop listens for activations, the only place macOS announces them to a command; polling the window list instead missed an app that was in front for 0.85 s. When the target comes forward it activates the app the user was in, once, and reports `took_focus` with `restored`. A click or modifier key within the last second means the user may have switched, and then nothing is undone. Measured on macOS 26.4 with a target brought forward through `open -a`: reported and handed back 5 of 5 times, after 4 to 29 ms, and quiet operations reported nothing. The guard covers one operation, not the time between two. Acceptance observes macOS activation events independently over the entire task, and reads the resulting application state independently of the caller's own verdict. A transient focus steal fails, even if focus returns before the action reply. A focus fact already returned by input must survive a failed post-action observation.
 
 ## Observation and identity
 
@@ -64,4 +64,4 @@ Delivery is `not_delivered`, `delivery_uncertain`, `delivered_unverified` or `de
 
 Read and write AX deadlines are separate. A read failure invalidates the observation. Each command is one process, so a late reply cannot contaminate another request and permission readings are always fresh.
 
-Endpoint focus facts returned by input are reported as `focus_violation` (exit 3) even when the post-action observation fails. A delivered command is not a completed goal, and `took_focus: false` is not full-interval evidence; the acceptance owner observes activation through cleanup.
+A target that came forward is reported as `focus_violation` (exit 3) even when the post-action observation fails. A delivered command is not a completed goal, and `took_focus: false` covers that operation only; the acceptance owner observes activation through cleanup.
