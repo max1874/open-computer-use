@@ -32,8 +32,9 @@ func requireReadable() throws {
     }
 }
 
-func secureField(_ element: AXUIElement) -> Bool {
-    let node = metadata(element)
+func secureField(_ element: AXUIElement) -> Bool { isSecure(metadata(element)) }
+
+func isSecure(_ node: NodeAttributes) -> Bool {
     let role = node.values[kAXRoleAttribute] as? String ?? ""
     return node.values[kAXSubroleAttribute] as? String == "AXSecureTextField" || role == "AXSecureTextField"
         || node.values["AXProtectedContent"] as? Bool == true
@@ -93,10 +94,13 @@ func attr(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
     if metadataAttributes.contains(name) { return metadata(element).values[name] as CFTypeRef? }
     if let known = census?[element]?.values[name] { return known as CFTypeRef }
     // Values are read only once the secure metadata has cleared them.
-    if name == kAXValueAttribute, secureField(element) {
-        // After the input, a field that no longer says what it is counts as unread, not as empty.
-        if census == nil, metadata(element).unreadSubrole { recordRead(.failure) }
-        return nil
+    if name == kAXValueAttribute {
+        let node = metadata(element)
+        if isSecure(node) {
+            // After the input, a field that no longer says what it is counts as unread, not as empty.
+            if census == nil, node.unreadSubrole { recordRead(.failure) }
+            return nil
+        }
     }
     guard axReadFailure == nil else { return nil }
     var value: CFTypeRef?
@@ -1136,7 +1140,8 @@ func executeAction(_ action: Action, on page: Page, app: NSRunningApplication, t
         }
         let mechanism = try pasteText(text, into: element, pid: pid)
         sleepMs(40)
-        let verified = expected.map { $0 == string(element, kAXValueAttribute) } ?? false
+        let after = string(element, kAXValueAttribute)
+        let verified = axReadFailure == nil && after == expected
         return ["detail": "text insertion delivered", "mechanism": mechanism, "verified": verified]
     case "TYPE_TEXT":
         guard let text else { throw BridgeError(message: "TYPE_TEXT needs text") }
