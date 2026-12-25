@@ -252,13 +252,13 @@ final class FocusContracts: XCTestCase {
         open.waitUntilExit()
         for _ in 0..<100 {
             if let running = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == app }) { return running }
-            usleep(100_000)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))  // the list of apps follows the main run loop
         }
         return try XCTUnwrap(nil, "\(app) did not start")
     }
 
     func wait(for app: NSRunningApplication) -> Bool {
-        for _ in 0..<100 where frontmostPID() != app.processIdentifier { usleep(100_000) }
+        for _ in 0..<100 where frontmostPID() != app.processIdentifier { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
         return frontmostPID() == app.processIdentifier
     }
 

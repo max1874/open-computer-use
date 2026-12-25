@@ -1,14 +1,16 @@
 // CI-only regression guards for the native execution boundary.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 const read = (path) => readFile(new URL(`../${path}`, import.meta.url), 'utf8');
 const source = await read('Sources/Bridge/Bridge.swift');
+const bridgeFiles = (await readdir(new URL('../Sources/Bridge', import.meta.url))).map((name) => `Sources/Bridge/${name}`);
+const bridge = (await Promise.all(bridgeFiles.map(read))).join('\n');
 
 test('the native bridge has no activation, cursor delivery or screenshot escape hatch', () => {
-  for (const forbidden of [/\.activate\s*\(/, /cghidEventTap/, /mouseEventSource/,
+  for (const forbidden of [/cghidEventTap/, /mouseEventSource/,
                            /case "activate"/, /case "capture"/, /case "DRAG"/, /case "INCREMENT"/, /case "DECREMENT"/, /CGPreflightScreenCaptureAccess/]) {
-    assert.doesNotMatch(source, forbidden);
+    assert.doesNotMatch(bridge, forbidden);
   }
   assert.match(source, /event\.postToPid\(pid\)/);
   assert.match(source, /unsupported background operation/);
@@ -16,16 +18,16 @@ test('the native bridge has no activation, cursor delivery or screenshot escape 
 
 test('the bridge activates only the app the user was in, after the target took the front', async () => {
   const guard = await read('Sources/Bridge/FocusGuard.swift');
-  assert.deepEqual(guard.match(/\.activate\s*\([^)]*\)/g), ['.activate()']);
-  assert.match(guard, /if app\.processIdentifier == target \{ handBack\(\) \} else \{ user = app\.processIdentifier \}/);
-  assert.match(guard, /if !userSwitched\(\) \{ handedBack = NSRunningApplication\(processIdentifier: user\)\?\.activate\(\)/);
+  assert.equal(bridge.match(/\.activate\s*\(/g).length, 1);
+  assert.match(guard, /if app\.processIdentifier != target \{ user = app\.processIdentifier \} else if let user \{ handBack\(to: user\) \}/);
+  assert.match(guard, /guard !userSwitched\(\), [^\n]*== target else \{ return \}\s+handedBack = NSRunningApplication\(processIdentifier: user\)\?\.activate\(\)/);
 });
 
 test('the background bridge cannot reach the visual fallback or the simulator', async () => {
   const manifest = await read('Package.swift');
   assert.match(manifest, /\.target\(name: "Bridge", dependencies: \["Core"\]\)/);
   assert.match(manifest, /\.target\(name: "Core"\)/);
-  for (const path of ['Sources/Bridge/Bridge.swift', 'Sources/Core/Table.swift', 'Sources/Core/Outcome.swift']) {
+  for (const path of [...bridgeFiles, 'Sources/Core/Table.swift', 'Sources/Core/Outcome.swift']) {
     const text = await read(path);
     assert.doesNotMatch(text, /^import (Pointer|Simulator)$/m, path);
     assert.doesNotMatch(text, /"axe"/, path);

@@ -56,7 +56,7 @@ package func outcome(_ result: Result<[String: Any], BridgeError>) -> (line: JSO
             ?? (verified ? Delivery.deliveredVerified : .deliveredUnverified).rawValue
         line = ["outcome": "delivered", "delivery": delivery]
         for key in ["verified", "took_focus", "restored", "detail", "mechanism"] { if let value = result[key] { line[key] = value } }
-    case .failure(let error) where error.delivery == .notDelivered && stale(error.message):
+    case .failure(let error) where error.delivery == .notDelivered && !error.focus.taken && stale(error.message):
         return (["outcome": "stale", "delivery": "not_delivered", "detail": error.message], 1)
     case .failure(let error):
         let refused = error.delivery == .notDelivered

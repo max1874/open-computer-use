@@ -1352,6 +1352,11 @@ package func holdInput() throws {
     guard flock(lease, LOCK_EX | LOCK_NB) == 0 else { throw BridgeError(message: "another agent is delivering input") }
 }
 
+/// Give the app a moment, watching for it to come forward late from an earlier operation.
+package func settle(on page: Page) -> FocusFacts {
+    watchingFocus(of: page.pid) { sleepMs(settleMilliseconds("WAIT")) }.focus
+}
+
 /// Execute one action the caller chose from this page, the observation just made.
 package func act(_ action: Action, on page: Page, text: String?) -> Result<[String: Any], BridgeError> {
     begin()

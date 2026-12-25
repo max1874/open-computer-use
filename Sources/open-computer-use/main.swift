@@ -136,7 +136,8 @@ func act(_ arguments: Arguments) throws -> Int32 {
     var line: JSON = ["outcome": "waited", "delivery": "not_delivered"]
     var code: Int32 = 0
     if operation == "WAIT" {
-        usleep(150_000)
+        let focus = settle(on: page)
+        if focus.taken { (line, code) = outcome(.failure(BridgeError(message: "the app came forward during the wait", focus: focus))) }
     } else {
         let refusal = machineWideRefusal(bundle: page.bundle, app: page.app, operation: operation,
                                          allowed: arguments.flags.contains("--machine-wide"))
