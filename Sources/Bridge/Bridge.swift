@@ -746,7 +746,12 @@ func exposeElectron(_ app: NSRunningApplication, instance: String) {
     let marker = "/private/tmp/open-computer-use-\(getuid())-electron-\(instance)"
     func asked() -> Date? { (try? FileManager.default.attributesOfItem(atPath: marker))?[.modificationDate] as? Date }
     if asked() == nil {
-        guard AXUIElementSetAttributeValue(appElement(app), "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success else { return }
+        let root = appElement(app)
+        AXUIElementSetMessagingTimeout(root, axWriteTimeout)
+        defer { AXUIElementSetMessagingTimeout(root, 0) }
+        let result = AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        recordRead(result)  // unanswered, the table would be short without saying so
+        guard result == .success else { return }
         close(open(marker, O_CREAT | O_EXCL | O_NOFOLLOW, 0o600))
     }
     let left = 3 - Date().timeIntervalSince(asked() ?? .distantPast)
