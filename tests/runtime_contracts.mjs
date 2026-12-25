@@ -122,6 +122,18 @@ test('all editing keys stay inside the native field-command whitelist', () => {
   assert.doesNotMatch(field, /cmd\+tab|cmd\+q/);
 });
 
+test('menu keys never beep in a native field of a background app', () => {
+  const guard = source.slice(source.indexOf('func requireMenuKey('), source.indexOf('func textRange('));
+  assert.match(guard, /frontmostPID\(\) != pid/);
+  assert.match(guard, /guard isWeb else \{ throw/);
+  const field = source.slice(source.indexOf('    case "KEY_CHORD":'), source.indexOf('    case "SELECT_TEXT":'));
+  assert.ok(field.indexOf('try requireMenuKey(key') > 0 && field.indexOf('try requireMenuKey(key') < field.indexOf('try pressKey('));
+  const paste = source.slice(source.indexOf('func pasteText('), source.indexOf('func pressMenuPath('));
+  assert.ok(paste.indexOf('try requireMenuKey("cmd+v"') > 0 && paste.indexOf('try requireMenuKey("cmd+v"') < paste.indexOf('try pressKey('));
+  const type = source.slice(source.indexOf('    case "TYPE_TEXT":'), source.indexOf('    case "SELECT":'));
+  assert.match(type, /if isWeb, focused == \.success[^\n]*\{\s+try pressKey\("cmd\+a"/);
+});
+
 test('editing requires a window editor', () => {
   const editor = source.slice(source.indexOf('func textEditor('), source.indexOf('let checkableRoles'));
   assert.match(editor, /filename\(of: element, role: role\)\.isEmpty/);
