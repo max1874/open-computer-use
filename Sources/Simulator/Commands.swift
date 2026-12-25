@@ -476,16 +476,29 @@ private func hinge(of device: Device) throws -> Double {
 }
 
 /// Move the hinge, wait until it is there, then until the displays have followed.
+///
+/// Once the phone has been opened, SpringBoard changes its fold animation at the next change of
+/// pose. If that is a turn, the turn can get lost, however long one waits before it (iOS 27.1). So
+/// opening ends with two degrees there and back, which use that change up.
 private func fold(_ device: Device, to degrees: Double, within tolerance: Double, by limit: Double) throws -> (degrees: Double, active: Display) {
-    try device.control("hinge-slider-control", type: "range", value: degrees)
-    return try sent {
-        let deadline = uptime() + limit
-        var now = try device.hinge()
-        while abs(now - degrees) > tolerance {
-            guard uptime() < deadline else { throw BridgeError(message: "the hinge did not reach \(degrees) degrees") }
-            now = try device.hinge()
+    let before = try device.screen().active
+    func move(to degrees: Double) throws -> (degrees: Double, active: Display) {
+        try device.control("hinge-slider-control", type: "range", value: degrees)
+        return try sent {
+            let deadline = uptime() + limit
+            var now = try device.hinge()
+            while abs(now - degrees) > tolerance {
+                guard uptime() < deadline else { throw BridgeError(message: "the hinge did not reach \(degrees) degrees") }
+                now = try device.hinge()
+            }
+            return (now, try steady(device, by: uptime() + limit) { _ in true })
         }
-        return (now, try steady(device, by: uptime() + limit) { _ in true })
+    }
+    let there = try move(to: degrees)
+    guard before.primary, !there.active.primary else { return there }
+    return try sent {
+        _ = try move(to: degrees < 90 ? degrees + 2 : degrees - 2)
+        return try move(to: degrees)
     }
 }
 
