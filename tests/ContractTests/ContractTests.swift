@@ -1,7 +1,8 @@
 // Regression contracts. Run in CI, never on the owner's workstation.
 
-import CoreGraphics
+import AppKit
 import XCTest
+@testable import Bridge
 @testable import Core
 @testable import Simulator
 
@@ -104,9 +105,11 @@ final class OutcomeContracts: XCTestCase {
         XCTAssertEqual(delivered.code, 3)
         XCTAssertEqual(delivered.line["outcome"] as? String, "focus_violation")
         XCTAssertEqual(delivered.line["delivery"] as? String, "delivered_unverified")
-        let lost = outcome(.failure(BridgeError(message: "reply unavailable", delivery: .uncertain, tookFocus: true)))
+        let lost = outcome(.failure(BridgeError(message: "reply unavailable", delivery: .uncertain,
+                                                focus: FocusFacts(taken: true, restored: true))))
         XCTAssertEqual(lost.code, 3)
         XCTAssertEqual(lost.line["delivery"] as? String, "delivery_uncertain")
+        XCTAssertEqual((lost.line["restored"] as? [String: Bool])?["frontmost"], true)
     }
 
     func testOnlyAProvenRefusalIsSafeToRetry() {
@@ -240,5 +243,38 @@ final class SimulatorContracts: XCTestCase {
     func testTextThatCannotBeTypedWholeIsNotTypedAtAll() throws {
         XCTAssertEqual(try typing("aB").count, 6)
         XCTAssertThrowsError(try typing("caf\u{e9}"))
+    }
+}
+
+final class FocusContracts: XCTestCase {
+    func open(_ app: String, _ options: String...) throws -> NSRunningApplication {
+        let open = try Process.run(URL(fileURLWithPath: "/usr/bin/open"), arguments: options + ["-a", app])
+        open.waitUntilExit()
+        for _ in 0..<100 {
+            if let running = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == app }) { return running }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))  // the list of apps follows the main run loop
+        }
+        return try XCTUnwrap(nil, "\(app) did not start")
+    }
+
+    func wait(for app: NSRunningApplication) -> Bool {
+        for _ in 0..<100 where frontmostPID() != app.processIdentifier { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+        return frontmostPID() == app.processIdentifier
+    }
+
+    func testAnAppThatComesForwardIsReportedAndSentBack() throws {
+        let target = try open("Calculator", "-g")
+        let user = try open("TextEdit", "-n")
+        defer { [target, user].forEach { $0.forceTerminate() } }
+        XCTAssertTrue(wait(for: user))
+        XCTAssertFalse(watchingFocus(of: target.processIdentifier) { usleep(100_000) }.focus.taken)
+
+        let facts = watchingFocus(of: target.processIdentifier) {
+            _ = try self.open("Calculator")
+            usleep(300_000)
+        }.focus
+        XCTAssertTrue(facts.taken)
+        XCTAssertTrue(facts.restored)
+        XCTAssertTrue(wait(for: user))
     }
 }

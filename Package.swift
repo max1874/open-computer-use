@@ -14,6 +14,6 @@ let package = Package(
         .target(name: "Pointer"),
         .target(name: "Simulator", dependencies: ["Core"]),
         .executableTarget(name: "open-computer-use", dependencies: ["Core", "Bridge", "Pointer", "Simulator"]),
-        .testTarget(name: "ContractTests", dependencies: ["Core", "Simulator"], path: "tests/ContractTests"),
+        .testTarget(name: "ContractTests", dependencies: ["Core", "Bridge", "Simulator"], path: "tests/ContractTests"),
     ]
 )

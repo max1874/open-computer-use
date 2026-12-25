@@ -11,7 +11,7 @@ Most computer-use agents look at the screen and move the mouse, so the Mac is th
 
 | Problem | What happens here |
 | --- | --- |
-| The agent needs your screen and your pointer | Observation is the accessibility tree; execution is `AXPress`, `AXValue` and keys addressed to the app's process. No screenshot, mouse event or activation path exists in the bridge |
+| The agent needs your screen and your pointer | Observation is the accessibility tree; execution is `AXPress`, `AXValue` and keys addressed to the app's process. The bridge has no screenshot or mouse event path, and activates nothing except to give you back the app you were in |
 | The UI moved between looking and clicking | A target is a reference from one observation, bound to the process instance and re-identified against a fresh census before any input |
 | A retry presses the button twice | Each `act` sends its operation at most once and classifies the delivery; an uncertain one exits `2` instead of replaying |
 | "Done" is only the model's opinion | Acceptance is the requested result read back from the app, plus an independent record of zero app activations for the whole task |
@@ -65,7 +65,7 @@ $ open-computer-use act TextEdit 9ff54a0e5b69 TYPE_TEXT e1 --text '后台写入�
 
 `act` runs in a fresh process, observes again and sends nothing unless the fingerprint still matches the observation the operation was chosen from. It then executes through the same guards and prints the outcome followed by the next observation. Text goes in with `--text`, keys with `--key`, selections with `--start` and `--length`; `observe --text` adds the window's visible text.
 
-Exit codes: `0` delivered, `1` refused or stale (nothing sent), `2` uncertain or unconfirmed delivery (read the window, never resend blind), `3` `focus_violation` (the app came forward: stop). None of them establishes that the whole task succeeded.
+Exit codes: `0` delivered, `1` refused or stale (nothing sent), `2` uncertain or unconfirmed delivery (read the window, never resend blind), `3` `focus_violation` (the app came forward: stop; `restored` says whether the front was handed back). None of them establishes that the whole task succeeded.
 
 ## Operations
 
@@ -170,7 +170,7 @@ Every outcome carries a `delivery`. Only a refusal proven to precede any input i
 - **Identity.** Targets are bound to the process PID and start time. Role, name and optional native identifier must be unique across the captured surface, including unpublished nodes; an incomplete or ambiguous identity is not executable, and a changed child path alone cannot select another control.
 - **One process per command.** AX metadata is batched per traversal, with separate read and write deadlines. Each `observe` or `act` is its own process, so no observation, permission reading or in-flight input outlives it, and nothing is replayed. An Electron app such as Slack is asked once per launch to publish its controls, which makes the first `observe` take 3 s longer.
 - **Secrets.** Secure fields are classified before value reads; their values and descendants are omitted and their writes skip read-back. Text given with `--text` passes through process arguments and the caller's transcript, so never type a secret that way.
-- **Focus.** `took_focus` samples the endpoints of one operation; a known `true`, even one returned with a post-dispatch error, is a `focus_violation` (exit `3`). Native APIs can still have app-specific side effects, so acceptance listens for macOS activation events across the whole task: a transient activation fails it, even if focus returns before the reply.
+- **Focus.** One `act` listens for macOS activation events from before its input until the app has settled. If the target comes forward, even for a moment, the operation is a `focus_violation` (exit `3`) with `took_focus: true`, and the front goes back to the app you were in, unless you had just clicked or held Command and may have switched yourself. That shortens a theft, it does not undo it: a key typed in between can land in the wrong app, so acceptance still listens across the whole task and one activation fails it.
 
 ## Limits
 
