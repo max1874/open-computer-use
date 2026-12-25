@@ -182,7 +182,9 @@ private func perform(_ command: String, _ arguments: [String], on device: Device
 
     case "hinge":
         let options = try Options(arguments, values: ["--tolerance", "--timeout"], words: 1...2)
-        let before = try hinge(of: device)
+        let (used, others) = try device.screen()
+        guard !others.isEmpty else { throw BridgeError(message: "\(device.name) has no hinge") }
+        let before = try device.hinge()
         guard options.words[0] == "set", options.words.count == 2 else {
             guard options.words[0] == "read" else { throw BridgeError(message: "use hinge read, or hinge set <0-180|closed|tabletop|open>") }
             return ["udid": device.udid, "hinge": posture(before)] as [String: Any]
@@ -190,7 +192,7 @@ private func perform(_ command: String, _ arguments: [String], on device: Device
         guard let degrees = ["closed": 0, "tabletop": 90, "open": 180][options.words[1]] ?? Double(options.words[1]), (0...180).contains(degrees) else {
             throw BridgeError(message: "\(options.words[1]) is not an angle; use 0 to 180, closed, tabletop or open")
         }
-        let (now, active) = try fold(device, to: degrees, within: options.number("--tolerance", 0...1, or: 0.5), by: options.number("--timeout", 0.5...15, or: 8))
+        let (now, active) = try fold(device, from: used, to: degrees, within: options.number("--tolerance", 0...1, or: 0.5), by: options.number("--timeout", 0.5...15, or: 8))
         return ["udid": device.udid, "previousDegrees": before, "hinge": posture(now),
                 "activeScreen": active.report(folds: true, active: true)] as [String: Any]
 
@@ -470,19 +472,13 @@ private func posture(_ degrees: Double) -> [String: Any] {
      "posture": degrees <= 0.5 ? "closed" : degrees >= 179.5 ? "open" : "partiallyOpen"]
 }
 
-private func hinge(of device: Device) throws -> Double {
-    guard try !device.screen().others.isEmpty else { throw BridgeError(message: "\(device.name) has no hinge") }
-    return try device.hinge()
-}
-
 /// Move the hinge, wait until it is there, then until the displays have followed.
 ///
-/// Once the phone has been opened, SpringBoard changes its fold animation at the next change of
+/// Once another display is in use, SpringBoard changes its fold animation at the next change of
 /// pose. If that is a turn, the turn can get lost, however long one waits before it (iOS 27.1). So
-/// opening ends with two degrees there and back, which use that change up.
-private func fold(_ device: Device, to degrees: Double, within tolerance: Double, by limit: Double) throws -> (degrees: Double, active: Display) {
-    let before = try device.screen().active
-    func move(to degrees: Double) throws -> (degrees: Double, active: Display) {
+/// opening and closing end with a fifth of a degree there and back, which uses that change up.
+private func fold(_ device: Device, from before: Display, to degrees: Double, within tolerance: Double, by limit: Double) throws -> (degrees: Double, active: Display) {
+    func move(to degrees: Double, within tolerance: Double) throws -> (degrees: Double, active: Display) {
         try device.control("hinge-slider-control", type: "range", value: degrees)
         return try sent {
             let deadline = uptime() + limit
@@ -494,11 +490,11 @@ private func fold(_ device: Device, to degrees: Double, within tolerance: Double
             return (now, try steady(device, by: uptime() + limit) { _ in true })
         }
     }
-    let there = try move(to: degrees)
-    guard before.primary, !there.active.primary else { return there }
+    let there = try move(to: degrees, within: tolerance)
+    guard there.active.id != before.id else { return there }
     return try sent {
-        _ = try move(to: degrees < 90 ? degrees + 2 : degrees - 2)
-        return try move(to: degrees)
+        _ = try move(to: degrees < 90 ? degrees + 0.2 : degrees - 0.2, within: 0.05)
+        return try move(to: degrees, within: 0.05)
     }
 }
 
@@ -526,11 +522,10 @@ private func rotate(_ device: Device, right: Bool, by limit: Double) throws -> (
 private func steady(_ device: Device, by deadline: TimeInterval, _ wanted: (Display) -> Bool) throws -> Display {
     var last: Display?, since = uptime()
     while uptime() < deadline {
-        let asked = uptime()
-        let now = try device.screen(within: max(1, deadline - asked)).active
+        let (now, others) = try device.screen(within: max(1, deadline - uptime()))
         if now != last { (last, since) = (now, uptime()) }
-        // An answer that took 5 s has already seen the displays stay the same.
-        if wanted(now), uptime() - since > 0.5 || uptime() - asked > 5 { return now }
+        // With another display still lit, the answer itself has waited for 5 s without a change.
+        if wanted(now), uptime() - since > 0.5 || others.contains(where: \.lit) { return now }
         usleep(100_000)
     }
     throw BridgeError(message: "the screen did not follow within the time given; the app in front may not support that orientation")
