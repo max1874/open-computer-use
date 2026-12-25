@@ -478,7 +478,7 @@ private func posture(_ degrees: Double) -> [String: Any] {
 /// pose. If that is a turn, the turn can get lost, however long one waits before it (iOS 27.1). So
 /// opening and closing end with a fifth of a degree there and back, which uses that change up.
 private func fold(_ device: Device, from before: Display, to degrees: Double, within tolerance: Double, by limit: Double) throws -> (degrees: Double, active: Display) {
-    func move(to degrees: Double, within tolerance: Double) throws -> (degrees: Double, active: Display) {
+    func move(to degrees: Double, within tolerance: Double) throws -> Double {
         try device.control("hinge-slider-control", type: "range", value: degrees)
         return try sent {
             let deadline = uptime() + limit
@@ -487,14 +487,17 @@ private func fold(_ device: Device, from before: Display, to degrees: Double, wi
                 guard uptime() < deadline else { throw BridgeError(message: "the hinge did not reach \(degrees) degrees") }
                 now = try device.hinge()
             }
-            return (now, try steady(device, by: uptime() + limit) { _ in true })
+            return now
         }
     }
-    let there = try move(to: degrees, within: tolerance)
-    guard there.active.id != before.id else { return there }
+    var now = try move(to: degrees, within: tolerance)
     return try sent {
-        _ = try move(to: degrees < 90 ? degrees + 0.2 : degrees - 0.2, within: 0.05)
-        return try move(to: degrees, within: 0.05)
+        // The display being left stays lit for 3 s after closing; there is no need to wait for that here.
+        if try steady(device, by: uptime() + limit, for: 1, whileLit: true, { _ in true }).id != before.id {
+            _ = try move(to: degrees < 90 ? degrees + 0.2 : degrees - 0.2, within: 0.05)
+            now = try move(to: degrees, within: 0.05)
+        }
+        return (now, try steady(device, by: uptime() + limit) { _ in true })
     }
 }
 
@@ -518,14 +521,14 @@ private func rotate(_ device: Device, right: Bool, by limit: Double) throws -> (
     return (before, try sent { try steady(device, by: uptime() + limit) { $0.id == before.id && $0.rotation == wanted } })
 }
 
-/// The active display once it is the wanted one and has stayed the same for half a second.
-private func steady(_ device: Device, by deadline: TimeInterval, _ wanted: (Display) -> Bool) throws -> Display {
+/// The active display once it is the wanted one and has stayed the same for a moment.
+private func steady(_ device: Device, by deadline: TimeInterval, for moment: TimeInterval = 0.5, whileLit: Bool = false, _ wanted: (Display) -> Bool) throws -> Display {
     var last: Display?, since = uptime()
     while uptime() < deadline {
-        let (now, others) = try device.screen(within: max(1, deadline - uptime()))
+        let (now, others) = try device.screen(within: max(1, deadline - uptime()), whileLit: whileLit)
         if now != last { (last, since) = (now, uptime()) }
         // With another display still lit, the answer itself has waited for 5 s without a change.
-        if wanted(now), uptime() - since > 0.5 || others.contains(where: \.lit) { return now }
+        if wanted(now), uptime() - since > moment || !whileLit && others.contains(where: \.lit) { return now }
         usleep(100_000)
     }
     throw BridgeError(message: "the screen did not follow within the time given; the app in front may not support that orientation")
