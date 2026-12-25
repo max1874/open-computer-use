@@ -33,7 +33,7 @@ Four tasks a shell cannot reach, each run once per tool by a separate Claude Cod
 | Home: read the first accessory and its state | Pass, background | Pass, background (Home was not running; it launched and quit it without an activation) |
 | Steam (CEF, no tree): read whether "Sign in to friends when Steam starts" is on | Pass through the visual fallback; frontmost app restored after each input | Pass with three `--headed` steps; Steam's helper was left frontmost |
 
-Both read the same answers (今天 22:00 明日天气; 灯 in 客厅, Unavailable; the Steam setting on). Completed: 4 of 4 here, 3 of 4 for agent-desktop; fully in the background: two each, not the same two. One run per task gives direction, not a score; the drivers and the apps' starting states also differed between runs. The gap found on our side is identity proof on Dou's sidebar button, which agent-desktop pressed safely in the background. Evidence (logs, activation records) is kept outside the repository.
+Both read the same answers (今天 22:00 明日天气; 灯 in 客厅, Unavailable; the Steam setting on). Completed: 4 of 4 here, 3 of 4 for agent-desktop; fully in the background: two each, not the same two. One run per task gives direction, not a score; the drivers and the apps' starting states also differed between runs. The gap found on our side was identity proof on Dou's sidebar button, which agent-desktop pressed safely in the background; since #26 `PRESS` opens it in the background here too. Evidence (logs, activation records) is kept outside the repository.
 
 ### Real-app sample, 2026-12-01
 
