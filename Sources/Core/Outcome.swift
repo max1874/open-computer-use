@@ -16,15 +16,30 @@ package enum Delivery: String {
     }
 }
 
+/// Whether the target came forward during an operation, and whether the front was handed back.
+package struct FocusFacts {
+    package let taken: Bool
+    package let restored: Bool
+
+    package init(taken: Bool = false, restored: Bool = false) {
+        self.taken = taken
+        self.restored = restored
+    }
+
+    package var fields: [String: Any] {
+        taken ? ["took_focus": true, "restored": ["frontmost": restored]] : ["took_focus": false]
+    }
+}
+
 package struct BridgeError: Error {
     package let message: String
     package var delivery: Delivery = .notDelivered
-    package var tookFocus = false
+    package var focus = FocusFacts()
 
-    package init(message: String, delivery: Delivery = .notDelivered, tookFocus: Bool = false) {
+    package init(message: String, delivery: Delivery = .notDelivered, focus: FocusFacts = FocusFacts()) {
         self.message = message
         self.delivery = delivery
-        self.tookFocus = tookFocus
+        self.focus = focus
     }
 }
 
@@ -40,14 +55,15 @@ package func outcome(_ result: Result<[String: Any], BridgeError>) -> (line: JSO
         let delivery = (result["disposition"] as? [String: String])?["delivery"]
             ?? (verified ? Delivery.deliveredVerified : .deliveredUnverified).rawValue
         line = ["outcome": "delivered", "delivery": delivery]
-        for key in ["verified", "took_focus", "detail", "mechanism"] { if let value = result[key] { line[key] = value } }
+        for key in ["verified", "took_focus", "restored", "detail", "mechanism"] { if let value = result[key] { line[key] = value } }
     case .failure(let error) where error.delivery == .notDelivered && stale(error.message):
         return (["outcome": "stale", "delivery": "not_delivered", "detail": error.message], 1)
     case .failure(let error):
         let refused = error.delivery == .notDelivered
         line = ["outcome": refused ? "refused" : error.delivery == .uncertain ? "unknown" : "executed, unconfirmed",
-                "delivery": error.delivery.rawValue, "took_focus": error.tookFocus,
+                "delivery": error.delivery.rawValue, "took_focus": error.focus.taken,
                 "detail": refused ? error.message : error.message + " Read the window before sending anything else."]
+        if let restored = error.focus.fields["restored"] { line["restored"] = restored }
         code = refused ? 1 : 2
     }
     if line["took_focus"] as? Bool == true {

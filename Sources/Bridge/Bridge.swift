@@ -1006,16 +1006,6 @@ func pressMenuPath(_ app: NSRunningApplication, _ path: String) throws -> String
     return describe(element)
 }
 
-func focusFacts(_ before: pid_t, _ app: NSRunningApplication) -> [String: Any] {
-    let after = frontmostPID()
-    return [
-        "frontmost_before": Int(before),
-        "frontmost_after": Int(after),
-        // Endpoint evidence only; full-run acceptance observes activation events independently.
-        "took_focus": before != app.processIdentifier && after == app.processIdentifier,
-    ]
-}
-
 func execute(_ action: Action, on page: Page, text: String?) throws -> [String: Any] {
     guard let app = NSRunningApplication(processIdentifier: page.pid), try processInstance(page.pid) == page.instance else {
         throw BridgeError(message: "stale: the observed process restarted")
@@ -1024,13 +1014,16 @@ func execute(_ action: Action, on page: Page, text: String?) throws -> [String: 
     dispatchProcess = (page.pid, page.instance)
     dispatchStarted = false
     defer { dispatchProcess = nil }
-    let before = frontmostPID()
+    let focus = FocusGuard(target: page.pid)
     do {
         let result = try executeAction(action, on: page, app: app, text: text)
+        // An app can come forward a moment after it has answered, so watch while it settles.
+        sleepMs(settleMilliseconds(action.operation))
         try requireProcess()
-        return result.merging(focusFacts(before, app)) { _, fact in fact }
+        return result.merging(focus.finish().fields) { _, fact in fact }
     } catch var error as BridgeError {
-        error.tookFocus = focusFacts(before, app)["took_focus"] as? Bool ?? false
+        if dispatchStarted { sleepMs(settleMilliseconds(action.operation)) }
+        error.focus = focus.finish()
         throw error
     }
 }

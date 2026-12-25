@@ -142,7 +142,6 @@ func act(_ arguments: Arguments) throws -> Int32 {
                                          allowed: arguments.flags.contains("--machine-wide"))
         let result: Result<[String: Any], BridgeError> = refusal.map { .failure($0) }
             ?? Bridge.act(action, on: page, text: textOperations.contains(operation) ? text : nil)
-        if case .success = result { usleep(useconds_t(settleMilliseconds(operation) * 1000)) }
         (line, code) = outcome(result)
     }
     emit(JSON(dictionaryLiteral: ("operation", operation), ("label", action.label)).merging(line))
