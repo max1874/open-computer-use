@@ -192,14 +192,14 @@ private func perform(_ command: String, _ arguments: [String], on device: Device
         guard let degrees = ["closed": 0, "tabletop": 90, "open": 180][options.words[1]] ?? Double(options.words[1]), (0...180).contains(degrees) else {
             throw BridgeError(message: "\(options.words[1]) is not an angle; use 0 to 180, closed, tabletop or open")
         }
-        let (now, active) = try fold(device, from: used, to: degrees, within: options.number("--tolerance", 0...1, or: 0.5), by: options.number("--timeout", 0.5...15, or: 8))
+        let (now, active) = try fold(device, from: used, to: degrees, within: options.number("--tolerance", 0...1, or: 0.5), by: options.number("--timeout", 1...15, or: 8))
         return ["udid": device.udid, "previousDegrees": before, "hinge": posture(now),
                 "activeScreen": active.report(folds: true, active: true)] as [String: Any]
 
     case "rotate":
         let options = try Options(arguments, values: ["--timeout"], words: 1...1)
         guard ["left", "right"].contains(options.words[0]) else { throw BridgeError(message: "use rotate left or rotate right") }
-        let (before, after) = try rotate(device, right: options.words[0] == "right", by: options.number("--timeout", 0.5...15, or: 8))
+        let (before, after) = try rotate(device, right: options.words[0] == "right", by: options.number("--timeout", 1...15, or: 8))
         return ["udid": device.udid, "direction": options.words[0], "previousRotation": before.rotation,
                 "activeScreen": after.report(folds: true, active: true)] as [String: Any]
 
@@ -493,7 +493,7 @@ private func fold(_ device: Device, from before: Display, to degrees: Double, wi
     var now = try move(to: degrees, within: tolerance)
     return try sent {
         // The display being left stays lit for 3 s after closing; there is no need to wait for that here.
-        if try steady(device, by: uptime() + limit, for: 1, whileLit: true, { _ in true }).id != before.id {
+        if try steady(device, by: uptime() + limit + 1, for: 1, whileLit: true, { _ in true }).id != before.id {
             _ = try move(to: degrees < 90 ? degrees + 0.2 : degrees - 0.2, within: 0.05)
             now = try move(to: degrees, within: 0.05)
         }
