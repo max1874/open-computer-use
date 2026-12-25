@@ -92,10 +92,11 @@ func attr(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
     let status = AXUIElementCopyAttributeValue(element, name as CFString, &value)
     // Match the census's optional-metadata handling. An unread diagnostic name
     // cannot erase a role/ID already proved by that census. Subrole stays fatal
-    // here so an unknown editable security classification cannot fail open.
-    if status != .failure || ![kAXIdentifierAttribute, kAXTitleUIElementAttribute, kAXDescriptionAttribute].contains(name) {
-        recordRead(status)
-    }
+    // for an editable or unknown role, so that its security classification cannot
+    // fail open. A SwiftUI toolbar button never answers for its subrole.
+    let isOptional = [kAXIdentifierAttribute, kAXTitleUIElementAttribute, kAXDescriptionAttribute].contains(name)
+        || (status == .failure && name == kAXSubroleAttribute && !(editableRoles.union([""])).contains(string(element, kAXRoleAttribute)))
+    if status != .failure || !isOptional { recordRead(status) }
     if attributeCache != nil, let value { attributeCache![element]?.values[name] = value }
     return value
 }
