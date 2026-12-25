@@ -1033,16 +1033,6 @@ func pressMenuPath(_ app: NSRunningApplication, _ path: String) throws -> String
     return describe(element)
 }
 
-func focusFacts(_ before: pid_t, _ app: NSRunningApplication) -> [String: Any] {
-    let after = frontmostPID()
-    return [
-        "frontmost_before": Int(before),
-        "frontmost_after": Int(after),
-        // Endpoint evidence only; full-run acceptance observes activation events independently.
-        "took_focus": before != app.processIdentifier && after == app.processIdentifier,
-    ]
-}
-
 func execute(_ action: Action, on page: Page, text: String?) throws -> [String: Any] {
     guard let app = NSRunningApplication(processIdentifier: page.pid), try processInstance(page.pid) == page.instance else {
         throw BridgeError(message: "stale: the observed process restarted")
@@ -1051,13 +1041,17 @@ func execute(_ action: Action, on page: Page, text: String?) throws -> [String: 
     dispatchProcess = (page.pid, page.instance)
     dispatchStarted = false
     defer { dispatchProcess = nil }
-    let before = frontmostPID()
-    do {
+    let (result, focus) = watchingFocus(of: page.pid) {
+        // An app can come forward a moment after it has answered, so keep watching while it settles.
+        defer { if dispatchStarted { sleepMs(settleMilliseconds(action.operation)) } }
         let result = try executeAction(action, on: page, app: app, text: text)
         try requireProcess()
-        return result.merging(focusFacts(before, app)) { _, fact in fact }
+        return result
+    }
+    do {
+        return try result.get().merging(focus.fields) { _, fact in fact }
     } catch var error as BridgeError {
-        error.tookFocus = focusFacts(before, app)["took_focus"] as? Bool ?? false
+        error.focus = focus
         throw error
     }
 }
@@ -1356,6 +1350,11 @@ package func holdInput() throws {
     let lease = open("/private/tmp/open-computer-use-\(getuid()).lock", O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
     guard lease >= 0 else { throw BridgeError(message: "could not open the input lease") }
     guard flock(lease, LOCK_EX | LOCK_NB) == 0 else { throw BridgeError(message: "another agent is delivering input") }
+}
+
+/// Give the app a moment, watching for it to come forward late from an earlier operation.
+package func settle(on page: Page) -> FocusFacts {
+    watchingFocus(of: page.pid) { sleepMs(settleMilliseconds("WAIT")) }.focus
 }
 
 /// Execute one action the caller chose from this page, the observation just made.

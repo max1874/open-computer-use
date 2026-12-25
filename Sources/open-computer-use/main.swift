@@ -136,13 +136,13 @@ func act(_ arguments: Arguments) throws -> Int32 {
     var line: JSON = ["outcome": "waited", "delivery": "not_delivered"]
     var code: Int32 = 0
     if operation == "WAIT" {
-        usleep(150_000)
+        let focus = settle(on: page)
+        if focus.taken { (line, code) = outcome(.failure(BridgeError(message: "the app came forward during the wait", focus: focus))) }
     } else {
         let refusal = machineWideRefusal(bundle: page.bundle, app: page.app, operation: operation,
                                          allowed: arguments.flags.contains("--machine-wide"))
         let result: Result<[String: Any], BridgeError> = refusal.map { .failure($0) }
             ?? Bridge.act(action, on: page, text: textOperations.contains(operation) ? text : nil)
-        if case .success = result { usleep(useconds_t(settleMilliseconds(operation) * 1000)) }
         (line, code) = outcome(result)
     }
     emit(JSON(dictionaryLiteral: ("operation", operation), ("label", action.label)).merging(line))
