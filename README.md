@@ -1,4 +1,6 @@
-# open-computer-use ⌘
+<img src="docs/icon/icon.png" width="96" alt="">
+
+# open-computer-use
 
 **Agents use your Mac's apps in the background, while you keep using yours.**
 No screenshots, no pointer, no app brought to the front. Apps inside an [iOS Simulator](#ios-simulator) are driven through the simulator itself, also in the background. For the windows the accessibility tree cannot read, a separate [visual fallback](#visual-fallback) does take them, briefly, and says so.
