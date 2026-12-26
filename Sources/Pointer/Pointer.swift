@@ -151,7 +151,18 @@ func bringForward(_ app: NSRunningApplication, _ window: Window, at point: CGPoi
 
 /// The front-most visible window under a point, of any app or layer.
 func topWindow(at point: CGPoint) -> Window? {
-    windows().first { $0.alpha > 0 && $0.bounds.contains(point) }
+    windows().first { $0.alpha > 0 && $0.bounds.contains(point) && !isClearDock($0, at: point) }
+}
+
+/// The Dock keeps a transparent window over its whole display (seen on macOS 27.3.1) that clicks fall
+/// through. It covers a point only where the system's own hit test finds the Dock there.
+func isClearDock(_ window: Window, at point: CGPoint) -> Bool {
+    guard NSRunningApplication(processIdentifier: window.pid)?.bundleIdentifier == "com.apple.dock" else { return false }
+    var hit: AXUIElement?
+    var pid: pid_t = 0
+    guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
+          let hit, AXUIElementGetPid(hit, &pid) == .success else { return false }
+    return pid != window.pid
 }
 
 func waitUntil(_ seconds: Double, _ condition: () -> Bool) -> Bool {
