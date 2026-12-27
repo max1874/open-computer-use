@@ -3,3 +3,4 @@
 recordings/
 traces/
 .DS_Store
+.env
