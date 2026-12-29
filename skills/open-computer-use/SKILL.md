@@ -62,7 +62,10 @@ The target app must be running. Start one without bringing it forward with
    ```
    The first output line says what happened; the rest is the new table.
 3. **Verify** from that table: the value, checked state, selection or window
-   you intended. A delivered operation is not a finished task. `active: false` is a sample and `took_focus: false` covers one operation, not the complete task interval. Whole-task acceptance needs an independent result reading and continuous activation events from setup through cleanup.
+   you intended. A delivered operation is not a finished task: read the
+   result back from the app. `active: false` is a sample and `took_focus: false`
+   covers one operation, not the time between two, so never report from them that
+   the whole task left the user undisturbed.
 
 | Operation | Does |
 |---|---|
