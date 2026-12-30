@@ -8,9 +8,9 @@ native observation → indexed operation/target choices → one guarded executio
 
 `Sources/Core` owns the pure table, shared by the Mac bridge and the simulator. Element refs use an `e` prefix (for example `e15`) so a numeric button label such as `2` cannot be mistaken for the reference itself. The prefix never enters a native path or identity; menu refs already have their own `m` prefix. `resolve` matches the caller's operation and ref against that table and refuses anything it does not offer.
 
-The built-in Agent (a model backend, risk approval, history, an inspector and an eval runner) was removed on 2026-12-02 (Max: "删"). Every caller was already a coding agent driving `observe` / `act` through the skill, and the measured comparison with agent-desktop that day ran through that route only. The last commit with it is `151eb18`.
+The built-in Agent (a model backend, risk approval, history, an inspector and an eval runner) was removed on 2026-12-02. Every caller was already a coding agent driving `observe` / `act` through the skill, and the measured comparison with agent-desktop that day ran through that route only. The last commit with it is `151eb18`.
 
-The command line was Python over a long-lived Swift bridge process until 2026-12-02 (Max: "可以做", after the question why Swift). It is one Swift executable now, split into modules whose dependencies carry the boundaries the separate executables used to: `Bridge` depends only on `Core`, so the compiler, not a convention, keeps the pointer (`Pointer`) and the simulator route (`Simulator`) out of the background executor. Each command is its own process, which removed the pipe protocol and with it the lost-reply and helper-replacement cases. The last commit with Python is `26db7b5`.
+The command line was Python over a long-lived Swift bridge process until 2026-12-02. It is one Swift executable now, split into modules whose dependencies carry the boundaries the separate executables used to: `Bridge` depends only on `Core`, so the compiler, not a convention, keeps the pointer (`Pointer`) and the simulator route (`Simulator`) out of the background executor. Each command is its own process, which removed the pipe protocol and with it the lost-reply and helper-replacement cases. The last commit with Python is `26db7b5`.
 
 ## Delivery boundary
 
