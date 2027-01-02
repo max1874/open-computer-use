@@ -12,6 +12,7 @@
 
 import Bridge
 import Core
+import Device
 import Foundation
 import Pointer
 import Simulator
@@ -37,6 +38,10 @@ let usage = """
       sim <device> act <fingerprint> <operation> [target] [--text T]
       sim <device> <command> ...              iOS Simulator, in the background; commands:
                                               \(commands.joined(separator: ", "))
+      device list
+      device <device> <command> ...           physical iOS/iPadOS device over USB CoreDevice HID,
+                                              in the background; commands:
+                                              \(deviceCommands.joined(separator: ", "))
 
     `--machine-wide` allows a change to the whole Mac (System Settings), only after the user said yes.
     """
@@ -188,6 +193,8 @@ func main(_ arguments: [String]) -> Int32 {
             return pointer(arguments)
         case "sim":
             return simulator(Array(rest))
+        case "device":
+            return physicalDevice(Array(rest))
         default:
             throw Usage("unknown command \(command)")
         }

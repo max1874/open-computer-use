@@ -4,6 +4,7 @@ import AppKit
 import XCTest
 @testable import Bridge
 @testable import Core
+@testable import Device
 @testable import Simulator
 
 func field(_ index: String, _ name: String, operations: [String] = ["SELECT_TEXT", "KEY_CHORD", "DRAG"]) -> Element {
@@ -243,6 +244,70 @@ final class SimulatorContracts: XCTestCase {
     func testTextThatCannotBeTypedWholeIsNotTypedAtAll() throws {
         XCTAssertEqual(try typing("aB").count, 6)
         XCTAssertThrowsError(try typing("caf\u{e9}"))
+    }
+}
+
+final class DeviceContracts: XCTestCase {
+    func testOnlyListedDeviceCommandsRun() {
+        for outside in ["agent", "remote", "init", "serve", "boot", "shutdown", "erase"] {
+            XCTAssertFalse(deviceCommands.contains(outside), outside)
+        }
+    }
+
+    func testDeviceResolutionMatchesExactAndRefusesAmbiguous() throws {
+        let ipad = PhysicalDevice(udid: "00008132-AAA", name: "iPad Pro", connectionType: "usb",
+                                  productType: "iPad16,3", marketingName: "iPad Pro 11-inch", osVersion: "27.2.1",
+                                  pairingState: "paired", ddiAvailable: true)
+        let phone1 = PhysicalDevice(udid: "00008140-111", name: "iPhone", connectionType: "usb",
+                                    productType: nil, marketingName: nil, osVersion: nil, pairingState: nil, ddiAvailable: nil)
+        let phone2 = PhysicalDevice(udid: "00008140-222", name: "iPhone", connectionType: "usb",
+                                    productType: nil, marketingName: nil, osVersion: nil, pairingState: nil, ddiAvailable: nil)
+        let all = [ipad, phone1, phone2]
+        XCTAssertEqual(try resolvePhysicalDevice("iPad Pro", in: all), ipad)
+        XCTAssertEqual(try resolvePhysicalDevice("ipad pro", in: all), ipad)
+        XCTAssertEqual(try resolvePhysicalDevice("00008140-222", in: all), phone2)
+        XCTAssertThrowsError(try resolvePhysicalDevice("iPhone", in: all))
+        XCTAssertThrowsError(try resolvePhysicalDevice("Missing", in: all))
+    }
+
+    func testKeyUsageAndChordParsing() throws {
+        XCTAssertEqual(try parseKeyUsage("return"), 0x28)
+        XCTAssertEqual(try parseKeyUsage("a"), 0x04)
+        XCTAssertEqual(try parseKeyUsage("0x29"), 0x29)
+        XCTAssertEqual(try parseKeyUsage("41"), 41)
+        XCTAssertThrowsError(try parseKeyUsage("0xFF"))
+        let (mods, key) = try parseKeyChord("cmd+shift+a")
+        XCTAssertEqual(mods, [0xE3, 0xE1])
+        XCTAssertEqual(key, 0x04)
+        XCTAssertThrowsError(try parseKeyChord("a"))
+    }
+
+    func testTextValidationRejectsNonUSCharacters() throws {
+        XCTAssertNoThrow(try validateUSText("Hello, Ferry 123!\n"))
+        XCTAssertThrowsError(try validateUSText("caf\u{e9}"))
+        XCTAssertThrowsError(try validateUSText("中文"))
+    }
+
+    func testBatchBuildsStepsAndRejectsUnknownOrNestedBatch() throws {
+        let (steps, cont) = try buildSteps("batch", [
+            "--step", "tap -x 100 -y 200",
+            "--step", "sleep 0.25",
+            "--step", "type 'hello world'",
+            "--step", "button home",
+        ])
+        XCTAssertFalse(cont)
+        XCTAssertEqual(steps.map { $0["op"] as? String }, ["tap", "sleep", "type", "button"])
+        XCTAssertThrowsError(try buildSteps("batch", ["--step", "batch --step 'button home'"]))
+        XCTAssertThrowsError(try buildSteps("batch", ["--step", "erase"]))
+    }
+
+    func testDeviceLeaseBlocksConcurrentAccess() throws {
+        let id = "test-\(UUID().uuidString)"
+        let fd = try deviceLease(id)
+        XCTAssertThrowsError(try deviceLease(id))
+        close(fd)
+        let fd2 = try deviceLease(id)
+        close(fd2)
     }
 }
 

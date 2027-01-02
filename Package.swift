@@ -13,7 +13,8 @@ let package = Package(
         .target(name: "Bridge", dependencies: ["Core"]),
         .target(name: "Pointer"),
         .target(name: "Simulator", dependencies: ["Core"]),
-        .executableTarget(name: "open-computer-use", dependencies: ["Core", "Bridge", "Pointer", "Simulator"]),
-        .testTarget(name: "ContractTests", dependencies: ["Core", "Bridge", "Simulator"], path: "tests/ContractTests"),
+        .target(name: "Device", dependencies: ["Core"]),
+        .executableTarget(name: "open-computer-use", dependencies: ["Core", "Bridge", "Pointer", "Simulator", "Device"]),
+        .testTarget(name: "ContractTests", dependencies: ["Core", "Bridge", "Simulator", "Device"], path: "tests/ContractTests"),
     ]
 )

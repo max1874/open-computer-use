@@ -1,6 +1,6 @@
 ---
 name: open-computer-use
-description: "Operate native macOS apps in the background through the accessibility tree, without moving the user's pointer or taking focus: read an app's controls, press buttons, fill fields, pick menu items and options, then read the result back; apps inside an iOS Simulator, also in the background; for windows with no accessibility tree (Steam and other Chromium/CEF surfaces), a screenshot-and-click fallback that briefly takes the pointer and focus. Use for desktop apps, System Settings, dialogs and Xcode's Device Hub — anything a shell command or browser-harness cannot reach."
+description: "Operate native macOS apps in the background through the accessibility tree, without moving the user's pointer or taking focus: read an app's controls, press buttons, fill fields, pick menu items and options, then read the result back; apps inside an iOS Simulator or on a USB-connected physical iPhone/iPad, also in the background; for windows with no accessibility tree (Steam and other Chromium/CEF surfaces), a screenshot-and-click fallback that briefly takes the pointer and focus. Use for desktop apps, System Settings, dialogs, iOS Simulators and paired physical iOS/iPadOS devices — anything a shell command or browser-harness cannot reach."
 ---
 
 # open-computer-use
@@ -144,6 +144,35 @@ if you did not start it, another session is using that simulator.
 
 Those taps are not checked against anything, so read a screenshot first and
 read the screen back after. Boot or shut down only a simulator this task owns.
+
+## Physical iOS / iPadOS devices
+
+Background work too: drives a paired, USB-connected iPhone or iPad (Developer
+Mode enabled) directly over CoreDevice HID and ScreenCapture without touching
+Device Hub, the Mac pointer or macOS focus.
+
+```bash
+open-computer-use device list
+open-computer-use device "iPad Pro" info
+open-computer-use device "iPad Pro" screenshot -o shot.png
+open-computer-use device "iPad Pro" tap -x 1796 -y 550          # screenshot pixels (default); --space normalized|raw
+open-computer-use device "iPad Pro" swipe --start-x 1200 --start-y 1500 --end-x 1200 --end-y 700 --duration 0.35
+open-computer-use device "iPad Pro" drag --start-x 400 --start-y 800 --end-x 400 --end-y 400 --hold 0.5
+open-computer-use device "iPad Pro" touch -x 800 -y 600 --down --up --delay 1.0
+open-computer-use device "iPad Pro" type 'hello'                # US keyboard only; --stdin, --file
+open-computer-use device "iPad Pro" key return                  # or esc, backspace, tab, up/down/left/right, 0x28
+open-computer-use device "iPad Pro" key-combo --chord cmd+a
+open-computer-use device "iPad Pro" button home                 # lock, power, volume-up, volume-down, mute, siri
+open-computer-use device "iPad Pro" rotate left                 # or right
+open-computer-use device "iPad Pro" batch --step "tap -x 1000 -y 1130" --step "sleep 0.5" --step "type 'hello'" --step "screenshot -o after.png"
+```
+
+Use `batch` whenever doing multiple steps in a row so they share one
+`CoreDeviceProxy` connection and `displayservice` authentication session.
+Coordinates default to pixels of the current oriented screenshot and are
+automatically transformed for portrait/landscape orientation. Take a screenshot
+before choosing coordinates and after acting to verify the real screen state.
+Only one command runs against a given physical device at a time.
 
 ## Visual fallback
 

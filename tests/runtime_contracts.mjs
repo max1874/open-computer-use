@@ -23,14 +23,30 @@ test('the bridge activates only the app the user was in, after the target took t
   assert.match(guard, /guard !userSwitched\(\), [^\n]*== target else \{ return \}\s+handedBack = NSRunningApplication\(processIdentifier: user\)\?\.activate\(\)/);
 });
 
-test('the background bridge cannot reach the visual fallback or the simulator', async () => {
+test('the background bridge cannot reach the visual fallback, simulator or physical device', async () => {
   const manifest = await read('Package.swift');
   assert.match(manifest, /\.target\(name: "Bridge", dependencies: \["Core"\]\)/);
   assert.match(manifest, /\.target\(name: "Core"\)/);
   for (const path of [...bridgeFiles, 'Sources/Core/Table.swift', 'Sources/Core/Outcome.swift']) {
     const text = await read(path);
-    assert.doesNotMatch(text, /^import (Pointer|Simulator)$/m, path);
+    assert.doesNotMatch(text, /^import (Pointer|Simulator|Device)$/m, path);
     assert.doesNotMatch(text, /"axe"/, path);
+  }
+});
+
+test('the physical device route runs only listed commands and stays off the Mac pointer and focus', async () => {
+  const device = await read('Sources/Device/Device.swift');
+  const start = device.indexOf('package let deviceCommands = [');
+  const listed = device.slice(start, device.indexOf('package struct PhysicalDevice'));
+  assert.ok(start >= 0 && listed.length > 0);
+  for (const outside of ['agent', 'remote', 'init', 'serve', 'boot', 'shutdown', 'erase']) {
+    assert.doesNotMatch(listed, new RegExp(`"${outside}"`), outside);
+  }
+  const refusal = device.indexOf('guard deviceCommands.contains(command) else {');
+  assert.ok(refusal >= 0 && refusal < device.indexOf('try deviceLease('));
+  assert.match(device, /guard !rest\.contains\("--udid"\)/);
+  for (const forbidden of [/cghidEventTap/, /mouseEventSource/, /\.activate\s*\(/]) {
+    assert.doesNotMatch(device, forbidden);
   }
 });
 

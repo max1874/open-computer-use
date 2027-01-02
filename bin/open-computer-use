@@ -8,4 +8,15 @@ if [ ! -x "$binary" ] || [ -n "$(find "$root/Sources" "$root/Package.swift" -new
   swift build --quiet -c release --package-path "$root" --product open-computer-use >&2
   touch "$binary"  # an unchanged build leaves the old timestamp
 fi
+if [ "${1:-}" = "device" ] && [ -f "$root/device-helper/Cargo.toml" ]; then
+  helper="$root/device-helper/target/release/ocu-device"
+  if [ ! -x "$helper" ] || [ -n "$(find "$root/device-helper/src" "$root/device-helper/Cargo.toml" "$root/device-helper/Cargo.lock" -newer "$helper" -print -quit 2>/dev/null)" ]; then
+    if ! command -v cargo >/dev/null 2>&1; then
+      echo "open-computer-use: Rust toolchain (cargo) is required to build the physical device helper (device-helper)" >&2
+      exit 1
+    fi
+    cargo build --quiet --release --manifest-path "$root/device-helper/Cargo.toml" >&2
+    touch "$helper"
+  fi
+fi
 exec "$binary" "$@"
