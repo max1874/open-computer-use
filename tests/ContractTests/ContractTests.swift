@@ -275,15 +275,25 @@ final class DeviceContracts: XCTestCase {
         XCTAssertEqual(try parseKeyUsage("a"), 0x04)
         XCTAssertEqual(try parseKeyUsage("0x29"), 0x29)
         XCTAssertEqual(try parseKeyUsage("41"), 41)
+        // Single-digit numeric key parses as HID keycode (matching `sim key`), not digit '4'.
+        XCTAssertEqual(try parseKeyUsage("4"), 4)
+        XCTAssertEqual(try parseKeyUsage("digit-4"), 0x21)
         XCTAssertThrowsError(try parseKeyUsage("0xFF"))
         let (mods, key) = try parseKeyChord("cmd+shift+a")
         XCTAssertEqual(mods, [0xE3, 0xE1])
         XCTAssertEqual(key, 0x04)
+        let (numMods, numKey) = try parseKeyChord("cmd+1")
+        XCTAssertEqual(numMods, [0xE3])
+        XCTAssertEqual(numKey, 0x1E)
+        // Non-modifier keys must be refused in modifier positions.
+        XCTAssertThrowsError(try parseModifierUsage("return"))
+        XCTAssertThrowsError(try parseKeyChord("return+a"))
         XCTAssertThrowsError(try parseKeyChord("a"))
     }
 
-    func testTextValidationRejectsNonUSCharacters() throws {
+    func testTextValidationRejectsEmptyAndNonUSCharacters() throws {
         XCTAssertNoThrow(try validateUSText("Hello, Ferry 123!\n"))
+        XCTAssertThrowsError(try validateUSText(""))
         XCTAssertThrowsError(try validateUSText("caf\u{e9}"))
         XCTAssertThrowsError(try validateUSText("中文"))
     }
@@ -299,6 +309,25 @@ final class DeviceContracts: XCTestCase {
         XCTAssertEqual(steps.map { $0["op"] as? String }, ["tap", "sleep", "type", "button"])
         XCTAssertThrowsError(try buildSteps("batch", ["--step", "batch --step 'button home'"]))
         XCTAssertThrowsError(try buildSteps("batch", ["--step", "erase"]))
+        // Reading stdin a second time (e.g. type --stdin inside batch --stdin) must be refused.
+        var consumed = true
+        XCTAssertThrowsError(try buildSingleStep("type", ["--stdin"], stdinConsumed: &consumed))
+    }
+
+    func testHelperTimeoutAndExitCodesMatchDeliveryContract() throws {
+        XCTAssertEqual(exitCode(for: .notDelivered), 1)
+        XCTAssertEqual(exitCode(for: .uncertain), 2)
+        let longTouch = try buildSteps("touch", ["-x", "100", "-y", "100", "--down", "--up", "--delay", "60"]).steps
+        XCTAssertGreaterThan(helperTimeout(for: longTouch), 100)
+        let longText = try buildSteps("type", [String(repeating: "a", count: 1200)]).steps
+        XCTAssertGreaterThan(helperTimeout(for: longText), 140)
+    }
+
+    func testDefaultScreenshotPathsDoNotCollideWithinSameSecond() throws {
+        let (steps, _) = try buildSteps("batch", ["--step", "screenshot", "--step", "screenshot"])
+        let paths = steps.compactMap { $0["output"] as? String }
+        XCTAssertEqual(paths.count, 2)
+        XCTAssertNotEqual(paths[0], paths[1])
     }
 
     func testDeviceLeaseBlocksConcurrentAccess() throws {

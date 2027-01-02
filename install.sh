@@ -35,7 +35,8 @@ REPO="$(cd "$(dirname "$0")" && pwd -P)"
 # Build before removing anything, so a failed build leaves the old command in place.
 "$REPO/bin/open-computer-use" --version >/dev/null
 if [ -f "$REPO/device-helper/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
-  cargo build --quiet --release --manifest-path "$REPO/device-helper/Cargo.toml"
+  cargo build --quiet --release --manifest-path "$REPO/device-helper/Cargo.toml" || \
+    echo "warning: could not pre-build device-helper (physical iOS device control requires Rust with edition 2024 and crates.io access)" >&2
 fi
 
 # Versions before 0.2 were a Python package installed as a uv tool.
