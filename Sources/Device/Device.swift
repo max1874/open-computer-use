@@ -73,6 +73,7 @@ package func physicalDevice(_ arguments: [String]) -> Int32 {
         let queryLease = try deviceLease(query, scope: "query")
         defer { close(queryLease) }
         let resolved = try resolvePhysicalDevice(query)
+        try requireNotCancelled()
         guard resolved.connectionType == "usb" else {
             throw BridgeError(message: "\(resolved.name) (\(resolved.udid)) is connected over \(resolved.connectionType) only; connect via USB for CoreDevice HID control")
         }
@@ -652,7 +653,29 @@ private func parseHelperError(_ stdout: String) -> BridgeError? {
     return BridgeError(message: message, delivery: delivery)
 }
 
+private let cancelLock = NSLock()
+private var receivedCancelSignal: Int32 = 0
+
+private func markCancelled(_ sig: Int32) {
+    cancelLock.lock()
+    if receivedCancelSignal == 0 { receivedCancelSignal = sig }
+    cancelLock.unlock()
+}
+
+private func isCancelled() -> Bool {
+    cancelLock.lock()
+    defer { cancelLock.unlock() }
+    return receivedCancelSignal != 0
+}
+
+private func requireNotCancelled() throws {
+    if isCancelled() {
+        throw BridgeError(message: "cancelled before sending input", delivery: .notDelivered)
+    }
+}
+
 private func runProcess(_ executable: String, _ arguments: [String], stdin: Data?, timeout: Double) throws -> (Int32, String, String) {
+    try requireNotCancelled()
     let child = Process()
     let outPipe = Pipe()
     let errPipe = Pipe()
@@ -672,13 +695,16 @@ private func runProcess(_ executable: String, _ arguments: [String], stdin: Data
     }
     let pid = child.processIdentifier
 
-    // Forward SIGTERM / SIGINT to the helper so it runs teardown cleanly instead of
-    // continuing as an orphan if the caller terminates open-computer-use.
+    // Forward SIGTERM / SIGINT to the child and remember cancellation so earlier
+    // discovery commands (such as devicectl) never fall through into helper input.
     let signalQueue = DispatchQueue(label: "open-computer-use.device.signals")
     let forward: (Int32) -> DispatchSourceSignal = { sig in
         signal(sig, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: sig, queue: signalQueue)
-        source.setEventHandler { kill(pid, SIGTERM) }
+        source.setEventHandler {
+            markCancelled(sig)
+            kill(pid, SIGTERM)
+        }
         source.resume()
         return source
     }
@@ -691,12 +717,13 @@ private func runProcess(_ executable: String, _ arguments: [String], stdin: Data
         signal(SIGINT, SIG_DFL)
     }
 
-    // Send SIGTERM first on timeout to allow graceful HID/media-stream teardown;
-    // escalate to SIGKILL only if the helper still has not exited after 4 s.
+    // Send SIGTERM first on timeout so the helper can release active touch/button,
+    // remove the virtual keyboard and stop the media stream (bounded at ~8 s);
+    // escalate to SIGKILL only if it still has not exited after 10 s.
     let softLimit = DispatchWorkItem { kill(pid, SIGTERM) }
     let hardLimit = DispatchWorkItem { kill(pid, SIGKILL) }
     DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: softLimit)
-    DispatchQueue.global().asyncAfter(deadline: .now() + timeout + 4.0, execute: hardLimit)
+    DispatchQueue.global().asyncAfter(deadline: .now() + timeout + 10.0, execute: hardLimit)
     defer {
         softLimit.cancel()
         hardLimit.cancel()

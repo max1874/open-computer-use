@@ -445,6 +445,13 @@ impl Session {
         now == self.initial_ppid && now != 1
     }
 
+    fn check_alive(&self, cancel: &tokio::sync::watch::Receiver<bool>) -> Result<(), HelperError> {
+        if *cancel.borrow() || !self.parent_alive() {
+            return Err(self.err("cancelled before completion"));
+        }
+        Ok(())
+    }
+
     async fn sleep_checked(&self, duration: Duration, cancel: &tokio::sync::watch::Receiver<bool>) -> Result<(), HelperError> {
         let deadline = tokio::time::Instant::now() + duration;
         let mut cancel = cancel.clone();
@@ -566,12 +573,32 @@ impl Session {
         })
     }
 
-    async fn ensure_orientation_mode(&mut self) -> Result<ScreenOrientation, HelperError> {
+    async fn ensure_orientation_mode(
+        &mut self,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<ScreenOrientation, HelperError> {
+        // When a previous input step already ran in a batch, an app transition may
+        // have rotated the screen without an explicit `rotate` or `screenshot` step.
+        if self.input_started {
+            self.screen_orientation = None;
+        }
         if let Some(o) = self.screen_orientation {
             return Ok(o);
         }
-        let (w, h) = self.ensure_screen_pixels().await?;
+        self.check_alive(cancel)?;
         let info = self.query_orientation_info().await?;
+        self.check_alive(cancel)?;
+        // If cached screen dimensions disagree with the fresh orientation's axis
+        // after an earlier input step, refresh dimensions from a fresh screenshot.
+        if self.input_started {
+            if let Some((cw, ch)) = self.screen_pixels {
+                if info.resolve_for_screen(cw, ch).is_err() {
+                    self.screen_pixels = None;
+                }
+            }
+        }
+        let (w, h) = self.ensure_screen_pixels().await?;
+        self.check_alive(cancel)?;
         let effective = info
             .resolve_for_screen(w, h)
             .map_err(|m| self.err(m))?;
@@ -753,6 +780,7 @@ impl Session {
         x: f64,
         y: f64,
         space: CoordSpace,
+        cancel: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<(u16, u16), HelperError> {
         match space {
             CoordSpace::Raw => {
@@ -769,7 +797,7 @@ impl Session {
                         "normalized coordinates ({x}, {y}) must be between 0.0 and 1.0"
                     )));
                 }
-                let orient = self.ensure_orientation_mode().await?;
+                let orient = self.ensure_orientation_mode(cancel).await?;
                 let (nx, ny) = orient.displayed_to_native(x, y);
                 Ok((
                     (nx * 65535.0).clamp(0.0, 65535.0).round() as u16,
@@ -777,6 +805,7 @@ impl Session {
                 ))
             }
             CoordSpace::Pixels => {
+                let orient = self.ensure_orientation_mode(cancel).await?;
                 let (w, h) = self.ensure_screen_pixels().await?;
                 let wf = f64::from(w);
                 let hf = f64::from(h);
@@ -787,7 +816,6 @@ impl Session {
                 }
                 let dx = x / wf;
                 let dy = y / hf;
-                let orient = self.ensure_orientation_mode().await?;
                 let (nx, ny) = orient.displayed_to_native(dx, dy);
                 Ok((
                     (nx * 65535.0).clamp(0.0, 65535.0).round() as u16,
@@ -807,14 +835,15 @@ impl Session {
         }
         match step {
             Step::Info => {
+                // Always read fresh dimensions and orientation for `info`.
+                self.screen_pixels = None;
+                self.screen_orientation = None;
                 let (w, h) = self.ensure_screen_pixels().await?;
                 let orient_info = self.query_orientation_info().await.ok();
                 let resolved_orient = orient_info
                     .as_ref()
                     .and_then(|i| i.resolve_for_screen(w, h).ok());
-                if let Some(o) = resolved_orient {
-                    self.screen_orientation = Some(o);
-                }
+                self.screen_orientation = resolved_orient;
                 let mut surfaces_json = Vec::new();
                 if let Ok(Ok(mut hid)) = tokio::time::timeout(
                     CONNECT_TIMEOUT,
@@ -906,11 +935,12 @@ impl Session {
                 count,
                 touches,
             } => {
-                let (hx, hy) = self.to_hid_point(*x, *y, *space).await?;
+                let (hx, hy) = self.to_hid_point(*x, *y, *space, cancel).await?;
                 let hold = hold_ms.unwrap_or(60);
                 let repeat = count.unwrap_or(1);
                 let fingers = touches.unwrap_or(1);
                 self.ensure_universal_hid(cancel).await?;
+                self.check_alive(cancel)?;
                 self.input_started = true;
 
                 for i in 0..repeat {
@@ -989,8 +1019,9 @@ impl Session {
                 space,
                 delay_ms,
             } => {
-                let (hx, hy) = self.to_hid_point(*x, *y, *space).await?;
+                let (hx, hy) = self.to_hid_point(*x, *y, *space, cancel).await?;
                 self.ensure_universal_hid(cancel).await?;
+                self.check_alive(cancel)?;
                 self.input_started = true;
                 self.active_touch = Some((hx, hy));
                 self.universal_hid
@@ -1025,12 +1056,13 @@ impl Session {
                 duration_ms,
                 steps,
             } => {
-                let (x1, y1) = self.to_hid_point(*start_x, *start_y, *space).await?;
-                let (x2, y2) = self.to_hid_point(*end_x, *end_y, *space).await?;
+                let (x1, y1) = self.to_hid_point(*start_x, *start_y, *space, cancel).await?;
+                let (x2, y2) = self.to_hid_point(*end_x, *end_y, *space, cancel).await?;
                 let duration = duration_ms.unwrap_or(350);
                 let count = steps.unwrap_or_else(|| (duration / 16).clamp(8, 120) as u32).max(1);
                 let step_delay = (duration / u64::from(count)).max(4);
                 self.ensure_universal_hid(cancel).await?;
+                self.check_alive(cancel)?;
                 self.input_started = true;
                 for i in 0..=count {
                     let t = f64::from(i) / f64::from(count);
@@ -1075,13 +1107,14 @@ impl Session {
                 steps,
                 hold_ms,
             } => {
-                let (x1, y1) = self.to_hid_point(*start_x, *start_y, *space).await?;
-                let (x2, y2) = self.to_hid_point(*end_x, *end_y, *space).await?;
+                let (x1, y1) = self.to_hid_point(*start_x, *start_y, *space, cancel).await?;
+                let (x2, y2) = self.to_hid_point(*end_x, *end_y, *space, cancel).await?;
                 let duration = duration_ms.unwrap_or(600);
                 let hold = hold_ms.unwrap_or(80);
                 let count = steps.unwrap_or(30).max(1);
                 let step_delay = (duration / u64::from(count)).max(4);
                 self.ensure_universal_hid(cancel).await?;
+                self.check_alive(cancel)?;
                 self.input_started = true;
                 self.active_touch = Some((x1, y1));
                 self.universal_hid
@@ -1128,6 +1161,7 @@ impl Session {
             Step::Type { text } => {
                 let sequence = encode_us_text(text).map_err(|m| self.err(m))?;
                 self.ensure_main_keyboard(cancel).await?;
+                self.check_alive(cancel)?;
                 self.input_started = true;
                 let shift = KeyboardUsage::new(0xE1).unwrap();
                 for (usage, need_shift) in &sequence {
@@ -1188,6 +1222,7 @@ impl Session {
                     );
                 }
                 self.ensure_main_keyboard(cancel).await?;
+                self.check_alive(cancel)?;
                 self.input_started = true;
                 if !mods.is_empty() {
                     let hid = self.universal_hid.as_mut().unwrap();
@@ -1229,6 +1264,7 @@ impl Session {
                 };
                 let hold = duration_ms.unwrap_or(default_hold);
                 self.ensure_indigo(cancel).await?;
+                self.check_alive(cancel)?;
                 self.input_started = true;
                 self.active_button = Some((usage_page, usage_code));
                 self.indigo_hid
@@ -1258,6 +1294,7 @@ impl Session {
                     }
                 };
                 self.ensure_orientation().await?;
+                self.check_alive(cancel)?;
                 self.input_started = true;
                 let client = self.orientation.as_mut().unwrap();
                 let state = tokio::time::timeout(STEP_TIMEOUT, client.rotate(dir))
@@ -1574,8 +1611,8 @@ async fn cmd_run(req: Request, cancel: tokio::sync::watch::Receiver<bool>) -> Re
                         err.message
                     } else {
                         format!(
-                            "{}; {} of {} steps ran before it",
-                            failures[0],
+                            "{}; {} of {} steps ran before stopping",
+                            failures.join("; "),
                             index,
                             req.steps.len()
                         )
