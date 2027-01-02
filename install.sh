@@ -34,6 +34,9 @@ REPO="$(cd "$(dirname "$0")" && pwd -P)"
 # The launcher rebuilds when a source is newer than the binary: a `git pull` here is the update.
 # Build before removing anything, so a failed build leaves the old command in place.
 "$REPO/bin/open-computer-use" --version >/dev/null
+if [ -f "$REPO/device-helper/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
+  cargo build --quiet --release --manifest-path "$REPO/device-helper/Cargo.toml"
+fi
 
 # Versions before 0.2 were a Python package installed as a uv tool.
 if command -v uv >/dev/null 2>&1 && uv tool list 2>/dev/null | grep -q '^open-computer-use '; then

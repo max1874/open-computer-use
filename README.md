@@ -3,7 +3,7 @@
 # open-computer-use
 
 **Agents use your Mac's apps in the background, while you keep using yours.**
-No screenshots, no pointer, no app brought to the front. Apps inside an [iOS Simulator](#ios-simulator) are driven through the simulator itself, also in the background. For the windows the accessibility tree cannot read, a separate [visual fallback](#visual-fallback) does take them, briefly, and says so.
+No screenshots, no pointer, no app brought to the front. Apps inside an [iOS Simulator](#ios-simulator) or on a USB-connected [physical iOS / iPadOS device](#physical-ios-and-ipados-devices) are driven directly over Apple's developer services, also in the background. For the windows the accessibility tree cannot read, a separate [visual fallback](#visual-fallback) does take them, briefly, and says so.
 
 <img src="docs/demo.gif" width="800" alt="An agent reads System Settings as an indexed control table while an editor stays in front, then presses Light: delivered, took_focus false">
 
@@ -157,6 +157,35 @@ The first argument is a booted simulator's name or UDID; a name two booted simul
 
 Each prints `{"command", "data": {"result"}, "didError"}`. `"didError": false` means the input was sent, not that the task is done: read the screen back. An error carries a `message` and its `delivery`; after `delivery_uncertain`, read the screen before anything else. `slider` reads the value back and corrects its own drag. A swipe up from the bottom edge does not go home; `button home` does. The commands in the table and the shape of their results are those of [AXe](https://github.com/cameroncooke/AXe), which this route ran as a separate program until 2026-12-24; what is not in the table is gone.
 
+## Physical iOS and iPadOS devices
+
+`device` drives a paired, USB-connected iPhone or iPad (Developer Mode enabled) directly over CoreDevice's RemoteXPC services — no Mac window, no pointer movement, no app activation, no VPN and no `sudo`. It connects through `usbmuxd` and `CoreDeviceProxy` over a userspace TCP/IPv6 tunnel (`device-helper`, built in Rust with [jkcoxson/idevice](https://github.com/jkcoxson/idevice)), holds the `com.apple.coredevice.displayservice` media-stream authentication gate open while sending HID events (`universalhidservice` for touch and virtual USB keyboard, `hid.indigo` for hardware buttons), and captures lossless PNG/JPEG frames through `screencaptureservice`.
+
+```console
+$ open-computer-use device list
+$ open-computer-use device "iPad Pro" screenshot -o screen.png
+$ open-computer-use device "iPad Pro" tap -x 1796 -y 550
+$ open-computer-use device "iPad Pro" batch --step "tap -x 1000 -y 1130" --step "sleep 0.5" --step "type 'hello'" --step "screenshot -o after.png"
+```
+
+`<device>` is a connected device's unique name or UDID; an ambiguous name is refused. Only one command runs against a given physical device at a time; a second is refused immediately rather than queued. Coordinates default to pixels of the current oriented screenshot (`--space pixels`); the helper queries `com.apple.coredevice.devicecontrol` orientation and maps display pixels into the touchscreen's native portrait digitizer space (`0..65535`). Pass `--space normalized` (`0.0..1.0`) or `--space raw` (`0..65535`) when needed. `batch` runs every step over one `CoreDeviceProxy` and `displayservice` session.
+
+| Command | Takes |
+| --- | --- |
+| `list` | nothing; lists connected physical devices with UDID, name, OS version and USB/network transport |
+| `info` | nothing; returns pixel dimensions, orientation and registered HID surfaces |
+| `screenshot` | `-o` / `--output PATH`, `--format png\|jpeg` |
+| `tap` | `-x -y`, `--space pixels\|normalized\|raw` (`--normalized`), `--hold S`, `--count 1\|2`, `--touches 1\|2` |
+| `touch` | `-x -y --down --up --delay S` (long press) |
+| `swipe`, `drag` | `--start-x --start-y --end-x --end-y --duration S --steps N` (`drag --hold S`) |
+| `type` | US-keyboard text, `--stdin` or `--file PATH` (checked before any key is pressed) |
+| `key`, `key-combo` | named key (`return`, `esc`, `backspace`, `tab`, `up`, …) or HID usage (`0x28`), `--chord cmd+a` or `--modifiers --key` |
+| `button` | `home`, `lock`, `power`, `side-button`, `volume-up`, `volume-down`, `mute`, `siri`, `--duration S` |
+| `rotate` | `left` or `right` |
+| `batch` | `--step "..."` or `--stdin`, `--continue-on-error`; supports `sleep S` and all commands above in one session |
+
+Requires the Rust toolchain (`cargo`) the first time `device` is invoked (rebuilt automatically by `bin/open-computer-use` when `device-helper/` changes). Verified on iPad Pro 11-inch (M4), iPadOS 27.2.1 in landscape (`2420x1668`): wake, unlock via `button home`, orientation-mapped `tap`, `swipe`, virtual keyboard `type`, `key-combo --chord cmd+a`, `key backspace` and `screenshot`, with zero Mac app activations.
+
 ## Guarantees
 
 Every outcome carries a `delivery`. Only a refusal proven to precede any input is `not_delivered`; a bridge result without one counts as delivered, and an error after input started can never become a refusal.
@@ -193,9 +222,11 @@ Acceptance is a real task in a real app: the requested result read back from the
 | `Sources/Core` | The observed action table, choice resolution, delivery outcomes and printing, shared by every executor |
 | `Sources/Bridge` | Native observation, identity and guarded background execution on a Mac app |
 | `Sources/Simulator` | The same table and guarded touch for an app in an iOS Simulator, over the services Device Hub uses |
+| `Sources/Device` | CLI contract, device resolution, locking and validation for physical iOS / iPadOS devices |
+| `device-helper` | Companion Rust helper (`ocu-device`, backed by `jkcoxson/idevice`) speaking CoreDeviceProxy, displayservice, UniversalHID, Indigo and ScreenCapture |
 | `Sources/Pointer` | The visual fallback: window capture and guarded pointer and keyboard input that restore pointer and focus |
-| `Sources/open-computer-use` | The command line: `observe` / `act`, the visual-fallback commands and `sim` |
+| `Sources/open-computer-use` | The command line: `observe` / `act`, the visual-fallback commands, `sim` and `device` |
 
-The bridge depends only on Core, so the compiler keeps the pointer and the simulator out of its reach.
+The bridge depends only on Core, so the compiler keeps the pointer, the simulator and the physical-device route out of its reach.
 
-The [design notes](docs/design.md) explain each boundary; [comparable projects](docs/comparison.md) covers how it differs from similar tools. Inspired by [browser-use/jev-ultrafast](https://github.com/browser-use/jev-ultrafast). The simulator route is derived from AXe 2.0.4 and [idb](https://github.com/facebook/idb), both MIT. MIT licensed; see [LICENSE](LICENSE).
+The [design notes](docs/design.md) explain each boundary; [comparable projects](docs/comparison.md) covers how it differs from similar tools. Inspired by [browser-use/jev-ultrafast](https://github.com/browser-use/jev-ultrafast). The simulator route is derived from AXe 2.0.4 and [idb](https://github.com/facebook/idb), both MIT. The physical-device helper uses [jkcoxson/idevice](https://github.com/jkcoxson/idevice) (MIT). MIT licensed; see [LICENSE](LICENSE).
