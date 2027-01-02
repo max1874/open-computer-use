@@ -67,13 +67,13 @@ package func physicalDevice(_ arguments: [String]) -> Int32 {
     return runEnvelope(command) {
         // Parse and validate every argument before touching locks or USB transport.
         let (steps, continueOnError) = try buildSteps(command, rest)
-        var leases: [Int32] = []
-        defer { leases.forEach { close($0) } }
-        leases.append(try deviceLease(query))
+        // Quick query-name lease prevents duplicate discovery piles; the canonical
+        // per-UDID exclusive lease is owned directly by `ocu-device` for the entire
+        // lifetime of the CoreDevice session and teardown.
+        let queryLease = try deviceLease(query, scope: "query")
+        defer { close(queryLease) }
         let resolved = try resolvePhysicalDevice(query)
-        if resolved.udid != query {
-            leases.append(try deviceLease(resolved.udid))
-        }
+        try requireNotCancelled()
         guard resolved.connectionType == "usb" else {
             throw BridgeError(message: "\(resolved.name) (\(resolved.udid)) is connected over \(resolved.connectionType) only; connect via USB for CoreDevice HID control")
         }
@@ -81,7 +81,6 @@ package func physicalDevice(_ arguments: [String]) -> Int32 {
         if command == "batch" {
             return ["outcome": "completed", "udid": resolved.udid, "steps": steps.count, "results": results]
         }
-        // Single commands with --pre-delay / --post-delay wrap the primary step with sleeps.
         if let primary = primaryResult(for: command, steps: steps, results: results) {
             return primary
         }
@@ -89,8 +88,15 @@ package func physicalDevice(_ arguments: [String]) -> Int32 {
     }
 }
 
+/// Exit codes mirror `Outcome.swift`: 0 delivered, 1 refused (`not_delivered`),
+/// 2 uncertain delivery (`delivery_uncertain`, unsafe to retry).
+func exitCode(for delivery: Delivery) -> Int32 {
+    delivery == .notDelivered ? 1 : 2
+}
+
 private func runEnvelope(_ command: String, body: () throws -> Any) -> Int32 {
     var line: [String: Any] = ["command": command, "didError": false]
+    var code: Int32 = 0
     do {
         line["data"] = ["result": try body()]
     } catch {
@@ -98,10 +104,11 @@ private func runEnvelope(_ command: String, body: () throws -> Any) -> Int32 {
         line["didError"] = true
         line["data"] = [String: Any]()
         line["error"] = ["message": err.message, "delivery": err.delivery.rawValue]
+        code = exitCode(for: err.delivery)
     }
     let data = try? JSONSerialization.data(withJSONObject: line, options: [.sortedKeys, .withoutEscapingSlashes])
     print(String(decoding: data ?? Data(), as: UTF8.self))
-    return line["didError"] as? Bool == true ? 1 : 0
+    return code
 }
 
 private func refuse(_ detail: String) -> Int32 {
@@ -109,11 +116,12 @@ private func refuse(_ detail: String) -> Int32 {
     return 1
 }
 
-/// Serialize access per physical device: two concurrent CoreDeviceProxy /
-/// displayservice sessions on one device can wedge `dtuhidd`.
-func deviceLease(_ id: String) throws -> Int32 {
+/// Non-blocking file lease. For physical device I/O, `ocu-device` itself owns the
+/// canonical per-UDID `.lock` file so the lock never drops ahead of helper teardown;
+/// Swift uses a separate `query` scope solely to shed duplicate discovery calls.
+func deviceLease(_ id: String, scope: String = "device") throws -> Int32 {
     let safe = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? id
-    let fd = open("/private/tmp/open-computer-use-\(getuid())-device-\(safe).lock",
+    let fd = open("/private/tmp/open-computer-use-\(getuid())-\(scope)-\(safe).lock",
                   O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
     guard fd >= 0 else {
         throw BridgeError(message: "could not open the physical device lease")
@@ -216,10 +224,12 @@ private func devicectlMetadata() -> [String: DeviceCtlMeta] {
 // MARK: - Command parsing and validation
 
 func buildSteps(_ command: String, _ arguments: [String]) throws -> (steps: [[String: Any]], continueOnError: Bool) {
+    var stdinConsumed = false
     if command == "batch" {
         let opts = try DeviceOptions(arguments, values: ["--step"], flags: ["--stdin", "--continue-on-error"])
         var lines = opts.all("--step")
         if opts.has("--stdin") {
+            stdinConsumed = true
             let stdinText = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
             lines += stdinText.split(separator: "\n").map(String.init)
         }
@@ -238,17 +248,17 @@ func buildSteps(_ command: String, _ arguments: [String]) throws -> (steps: [[St
                 }
                 steps.append(["op": "sleep", "durationMs": Int((secs * 1000).rounded())])
             } else if op != "batch" && deviceCommands.contains(op) {
-                steps += try buildSingleStep(op, opArgs)
+                steps += try buildSingleStep(op, opArgs, stdinConsumed: &stdinConsumed)
             } else {
                 throw BridgeError(message: "unsupported batch step '\(op)'; use sleep or one of \(deviceCommands.filter { $0 != "batch" })")
             }
         }
         return (steps, opts.has("--continue-on-error"))
     }
-    return (try buildSingleStep(command, arguments), false)
+    return (try buildSingleStep(command, arguments, stdinConsumed: &stdinConsumed), false)
 }
 
-func buildSingleStep(_ command: String, _ arguments: [String]) throws -> [[String: Any]] {
+func buildSingleStep(_ command: String, _ arguments: [String], stdinConsumed: inout Bool) throws -> [[String: Any]] {
     let pauses = ["--pre-delay", "--post-delay"]
     let spaces = Set(["pixels", "normalized", "raw"])
 
@@ -283,7 +293,9 @@ func buildSingleStep(_ command: String, _ arguments: [String]) throws -> [[Strin
             throw BridgeError(message: "--format must be png or jpeg")
         }
         let ext = fmt == "png" ? "png" : "jpg"
-        let defaultName = "Device-\(ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")).\(ext)"
+        let unique = UUID().uuidString.prefix(8).lowercased()
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let defaultName = "Device-\(stamp)-\(unique).\(ext)"
         var url = URL(fileURLWithPath: opts["--output"] ?? opts["-o"] ?? opts.words.first ?? (NSTemporaryDirectory() + defaultName))
         if (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
             url.appendPathComponent(defaultName)
@@ -382,10 +394,20 @@ func buildSingleStep(_ command: String, _ arguments: [String]) throws -> [[Strin
         guard sources == 1 else {
             throw BridgeError(message: "type needs one of: the text, --stdin, --file")
         }
-        var text = try opts.words.first
-            ?? opts["--file"].map { try String(contentsOfFile: $0, encoding: .utf8) }
-            ?? String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
-        if opts.has("--stdin"), text.hasSuffix("\n") { text.removeLast() }
+        let text: String
+        if let literal = opts.words.first {
+            text = literal
+        } else if let path = opts["--file"] {
+            text = try String(contentsOfFile: path, encoding: .utf8)
+        } else {
+            guard !stdinConsumed else {
+                throw BridgeError(message: "stdin can only be read once; do not combine batch --stdin or multiple type --stdin steps")
+            }
+            stdinConsumed = true
+            var raw = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
+            if raw.hasSuffix("\n") { raw.removeLast() }
+            text = raw
+        }
         try validateUSText(text)
         return try wrapPauses(["op": "type", "text": text], opts)
 
@@ -454,6 +476,42 @@ private func primaryResult(for command: String, steps: [[String: Any]], results:
     return results.last
 }
 
+/// Compute a wall-clock timeout budget from the actual accepted steps so long
+/// valid operations (`touch --delay 60`, `drag --duration 30`, long `type`, or
+/// multi-step `batch` with `sleep`) are never killed mid-flight.
+func helperTimeout(for steps: [[String: Any]]) -> Double {
+    var total = 45.0
+    for step in steps {
+        let op = step["op"] as? String ?? ""
+        switch op {
+        case "sleep":
+            total += Double(step["durationMs"] as? Int ?? 0) / 1000.0 + 2.0
+        case "touch":
+            total += Double(step["delayMs"] as? Int ?? 0) / 1000.0 + 5.0
+        case "swipe":
+            total += Double(step["durationMs"] as? Int ?? 350) / 1000.0 + 5.0
+        case "drag":
+            let dur = Double(step["durationMs"] as? Int ?? 600) / 1000.0
+            let hold = Double(step["holdMs"] as? Int ?? 80) / 1000.0
+            total += dur + hold + 5.0
+        case "tap":
+            let hold = Double(step["holdMs"] as? Int ?? 60) / 1000.0
+            let count = Double(step["count"] as? Int ?? 1)
+            total += hold * count + max(0, count - 1) * 0.1 + 5.0
+        case "type":
+            let chars = (step["text"] as? String)?.count ?? 0
+            total += Double(chars) * 0.08 + 10.0
+        case "key":
+            total += Double(step["holdMs"] as? Int ?? 35) / 1000.0 + 5.0
+        case "button":
+            total += Double(step["durationMs"] as? Int ?? 1200) / 1000.0 + 5.0
+        default:
+            total += 25.0
+        }
+    }
+    return total
+}
+
 // MARK: - Key / Text parsing (validated before any I/O)
 
 private let namedKeys: [String: Int] = [
@@ -464,39 +522,51 @@ private let namedKeys: [String: Int] = [
     "space": 0x2C,
     "home": 0x4A, "page-up": 0x4B, "delete": 0x4C, "end": 0x4D, "page-down": 0x4E,
     "right": 0x4F, "left": 0x50, "down": 0x51, "up": 0x52,
+    "digit-1": 0x1E, "digit-2": 0x1F, "digit-3": 0x20, "digit-4": 0x21, "digit-5": 0x22,
+    "digit-6": 0x23, "digit-7": 0x24, "digit-8": 0x25, "digit-9": 0x26, "digit-0": 0x27,
 ]
 
 private let namedModifiers: [String: Int] = [
-    "ctrl": 0xE0, "control": 0xE0,
-    "shift": 0xE1,
-    "alt": 0xE2, "opt": 0xE2, "option": 0xE2,
-    "cmd": 0xE3, "command": 0xE3, "gui": 0xE3,
+    "ctrl": 0xE0, "control": 0xE0, "left-ctrl": 0xE0,
+    "shift": 0xE1, "left-shift": 0xE1,
+    "alt": 0xE2, "opt": 0xE2, "option": 0xE2, "left-alt": 0xE2,
+    "cmd": 0xE3, "command": 0xE3, "gui": 0xE3, "left-cmd": 0xE3,
+    "right-ctrl": 0xE4, "right-shift": 0xE5, "right-alt": 0xE6, "right-opt": 0xE6, "right-cmd": 0xE7,
 ]
 
+/// Parse a HID keyboard usage (`key` / `--key`). Numeric tokens (`4`, `41`, `0x28`)
+/// are HID usages matching `sim key`; letters (`a`..`z`) and named keys (`return`,
+/// `esc`, `digit-4`, …) map to their HID usages.
 func parseKeyUsage(_ raw: String) throws -> Int {
     let trimmed = raw.trimmingCharacters(in: .whitespaces).lowercased()
     if let named = namedKeys[trimmed] { return named }
-    if trimmed.count == 1, let ch = trimmed.first, let ascii = ch.asciiValue {
-        if ascii >= 97 && ascii <= 122 { return 0x04 + Int(ascii - 97) }
-        if ascii >= 49 && ascii <= 57 { return 0x1E + Int(ascii - 49) }
-        if ascii == 48 { return 0x27 }
+    let parsed: Int? = trimmed.hasPrefix("0x")
+        ? Int(trimmed.dropFirst(2), radix: 16)
+        : Int(trimmed)
+    if let code = parsed {
+        guard (1...0xE7).contains(code) else {
+            throw BridgeError(message: "\(raw) is not a valid HID key usage (1..231 / 0x01..0xE7)")
+        }
+        return code
     }
-    let parsed: Int?
-    if trimmed.hasPrefix("0x") {
-        parsed = Int(trimmed.dropFirst(2), radix: 16)
-    } else {
-        parsed = Int(trimmed)
+    if trimmed.count == 1, let ascii = trimmed.first?.asciiValue, ascii >= 97 && ascii <= 122 {
+        return 0x04 + Int(ascii - 97)
     }
-    guard let code = parsed, (1...0xE7).contains(code) else {
-        throw BridgeError(message: "\(raw) is not a valid HID key name or usage (1..231 / 0x01..0xE7)")
-    }
-    return code
+    throw BridgeError(message: "\(raw) is not a valid HID key name or usage (1..231 / 0x01..0xE7)")
 }
 
+/// Modifiers are strictly HID keyboard modifiers (`0xE0..0xE7`) so a typo like
+/// `return+a` can never press a non-modifier key first.
 func parseModifierUsage(_ raw: String) throws -> Int {
     let trimmed = raw.trimmingCharacters(in: .whitespaces).lowercased()
     if let named = namedModifiers[trimmed] { return named }
-    return try parseKeyUsage(trimmed)
+    let parsed: Int? = trimmed.hasPrefix("0x")
+        ? Int(trimmed.dropFirst(2), radix: 16)
+        : Int(trimmed)
+    if let code = parsed, (0xE0...0xE7).contains(code) {
+        return code
+    }
+    throw BridgeError(message: "\(raw) is not a valid modifier; use ctrl, shift, alt/opt, cmd or HID usage 224..231 (0xE0..0xE7)")
 }
 
 func parseKeyChord(_ chord: String) throws -> ([Int], Int) {
@@ -505,11 +575,20 @@ func parseKeyChord(_ chord: String) throws -> ([Int], Int) {
         throw BridgeError(message: "--chord must look like cmd+a or cmd+shift+z")
     }
     let mods = try parts.dropLast().map(parseModifierUsage)
-    let key = try parseKeyUsage(parts.last!)
+    let rawKey = parts.last!.lowercased()
+    let key: Int
+    if rawKey.count == 1, let ascii = rawKey.first?.asciiValue, ascii >= 48 && ascii <= 57 {
+        key = ascii == 48 ? 0x27 : 0x1E + Int(ascii - 49)
+    } else {
+        key = try parseKeyUsage(rawKey)
+    }
     return (mods, key)
 }
 
 func validateUSText(_ text: String) throws {
+    guard !text.isEmpty else {
+        throw BridgeError(message: "type text cannot be empty")
+    }
     for scalar in text.unicodeScalars {
         let v = scalar.value
         let ok = v == 0x09 || v == 0x0A || v == 0x0D || (0x20...0x7E).contains(v)
@@ -528,8 +607,6 @@ func locateHelper() throws -> String {
         }
         return explicit
     }
-    // Walk up from the running Swift executable (.build/release/open-computer-use or
-    // .build/<triple>/release/open-computer-use) to locate <repo>/device-helper/target/release/ocu-device.
     var dir = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
     for _ in 0..<6 {
         let candidate = dir.appendingPathComponent("device-helper/target/release/ocu-device").path
@@ -547,7 +624,7 @@ private func runHelper(udid: String, steps: [[String: Any]], continueOnError: Bo
         "continueOnError": continueOnError,
     ]
     let stdinData = try JSONSerialization.data(withJSONObject: payload, options: [])
-    let timeout: Double = max(45, Double(steps.count) * 15)
+    let timeout = helperTimeout(for: steps)
     let (status, stdout, stderr) = try runProcess(helper, ["run"], stdin: stdinData, timeout: timeout)
     if let err = parseHelperError(stdout) { throw err }
     guard status == 0 else {
@@ -576,7 +653,29 @@ private func parseHelperError(_ stdout: String) -> BridgeError? {
     return BridgeError(message: message, delivery: delivery)
 }
 
+private let cancelLock = NSLock()
+private var receivedCancelSignal: Int32 = 0
+
+private func markCancelled(_ sig: Int32) {
+    cancelLock.lock()
+    if receivedCancelSignal == 0 { receivedCancelSignal = sig }
+    cancelLock.unlock()
+}
+
+private func isCancelled() -> Bool {
+    cancelLock.lock()
+    defer { cancelLock.unlock() }
+    return receivedCancelSignal != 0
+}
+
+private func requireNotCancelled() throws {
+    if isCancelled() {
+        throw BridgeError(message: "cancelled before sending input", delivery: .notDelivered)
+    }
+}
+
 private func runProcess(_ executable: String, _ arguments: [String], stdin: Data?, timeout: Double) throws -> (Int32, String, String) {
+    try requireNotCancelled()
     let child = Process()
     let outPipe = Pipe()
     let errPipe = Pipe()
@@ -594,9 +693,41 @@ private func runProcess(_ executable: String, _ arguments: [String], stdin: Data
         child.standardInput = FileHandle.nullDevice
         try child.run()
     }
-    let limit = DispatchWorkItem { kill(child.processIdentifier, SIGKILL) }
-    DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: limit)
-    defer { limit.cancel() }
+    let pid = child.processIdentifier
+
+    // Forward SIGTERM / SIGINT to the child and remember cancellation so earlier
+    // discovery commands (such as devicectl) never fall through into helper input.
+    let signalQueue = DispatchQueue(label: "open-computer-use.device.signals")
+    let forward: (Int32) -> DispatchSourceSignal = { sig in
+        signal(sig, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: sig, queue: signalQueue)
+        source.setEventHandler {
+            markCancelled(sig)
+            kill(pid, SIGTERM)
+        }
+        source.resume()
+        return source
+    }
+    let termSource = forward(SIGTERM)
+    let intSource = forward(SIGINT)
+    defer {
+        termSource.cancel()
+        intSource.cancel()
+        signal(SIGTERM, SIG_DFL)
+        signal(SIGINT, SIG_DFL)
+    }
+
+    // Send SIGTERM first on timeout so the helper can release active touch/button,
+    // remove the virtual keyboard and stop the media stream (bounded at ~8 s);
+    // escalate to SIGKILL only if it still has not exited after 10 s.
+    let softLimit = DispatchWorkItem { kill(pid, SIGTERM) }
+    let hardLimit = DispatchWorkItem { kill(pid, SIGKILL) }
+    DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: softLimit)
+    DispatchQueue.global().asyncAfter(deadline: .now() + timeout + 10.0, execute: hardLimit)
+    defer {
+        softLimit.cancel()
+        hardLimit.cancel()
+    }
 
     var outData = Data()
     var errData = Data()

@@ -1,4 +1,6 @@
+use std::ffi::CString;
 use std::io::Read;
+use std::os::unix::io::RawFd;
 use std::path::Path;
 use std::time::Duration;
 
@@ -17,12 +19,13 @@ use idevice::{
     core_device_proxy::CoreDeviceProxy,
     provider::IdeviceProvider,
     rsd::RsdHandshake,
-    tcp::handle::{AdapterHandle, UdpSocketHandle},
+    tcp::handle::AdapterHandle,
     usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection},
     xpc::{Dictionary as XpcDictionary, XPCObject},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::task::JoinHandle;
 
 /// Device Hub sends 140 for screen sharing; higher masks make media negotiation fail.
 const CLIENT_SUPPORTED_FEATURES: u64 = 140;
@@ -31,6 +34,9 @@ const CLIENT_SUPPORTED_FEATURES: u64 = 140;
 const HID_AUTH_SETTLE_MS: u64 = 350;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
+const PARENT_POLL_MS: u64 = 100;
+const HID_MODIFIER_MIN: u16 = 0xE0;
+const HID_MODIFIER_MAX: u16 = 0xE7;
 
 const NAMED_BUTTONS: &[(&str, u64, u64, u64)] = &[
     ("home", 0x0C, 0x40, 80),
@@ -224,10 +230,57 @@ impl HelperError {
     }
 }
 
-struct MediaAuthGate {
-    client: DisplayServiceClient<Box<dyn ReadWrite>>,
-    _audio_udp: UdpSocketHandle,
-    _video_udp: UdpSocketHandle,
+/// Exclusive per-UDID file lock owned directly by `ocu-device`, held from before
+/// connecting to `CoreDeviceProxy` until after `Session::teardown` finishes.
+/// Keeping the lease in the process that performs device I/O guarantees no
+/// second command can collide on the device even if the parent CLI dies.
+struct DeviceLock {
+    fd: RawFd,
+}
+
+impl DeviceLock {
+    fn acquire(udid: &str) -> Result<Self, HelperError> {
+        let safe: String = udid
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        let uid = unsafe { libc::geteuid() };
+        let path = format!("/private/tmp/open-computer-use-{uid}-device-{safe}.lock");
+        let cpath = CString::new(path)
+            .map_err(|_| HelperError::refused("invalid device UDID for lock path"))?;
+        let fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(HelperError::refused("could not open the physical device lease"));
+        }
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            unsafe { libc::close(fd) };
+            return Err(HelperError::refused(
+                "another command is currently using this device; run commands on one device one after another",
+            ));
+        }
+        Ok(Self { fd })
+    }
+}
+
+impl Drop for DeviceLock {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,6 +311,10 @@ impl ScreenOrientation {
         }
     }
 
+    fn is_landscape(self) -> bool {
+        matches!(self, Self::LandscapeLeft | Self::LandscapeRight)
+    }
+
     /// The screenshot and display coordinates are oriented to how the user sees
     /// the screen, whereas `mainTouchscreen` HID reports are always in native
     /// portrait sensor coordinates (0..65535).
@@ -274,8 +331,44 @@ impl ScreenOrientation {
 struct OrientationInfo {
     orientation: String,
     non_flat: String,
-    effective: ScreenOrientation,
     locked: bool,
+}
+
+impl OrientationInfo {
+    /// Resolve interface orientation checked against the captured screenshot's
+    /// aspect ratio. Never silently assumes portrait for a landscape screen, and
+    /// never rotates a portrait-only screenshot because of a sideways sensor reading.
+    fn resolve_for_screen(&self, width: u32, height: u32) -> Result<ScreenOrientation, String> {
+        let primary = ScreenOrientation::from_wire(&self.orientation);
+        let fallback = ScreenOrientation::from_wire(&self.non_flat);
+        if width > height {
+            if let Some(o) = primary.filter(|o| o.is_landscape()) {
+                return Ok(o);
+            }
+            if let Some(o) = fallback.filter(|o| o.is_landscape()) {
+                return Ok(o);
+            }
+            return Err(format!(
+                "screen is landscape ({width}x{height}) but device orientation is '{}' / '{}'; cannot map coordinates safely",
+                self.orientation, self.non_flat
+            ));
+        }
+        // Portrait screenshot (height >= width): respect upside-down if reported;
+        // otherwise an upright portrait interface uses native portrait coordinates
+        // (even if the device sensor reads flat or sideways under orientation lock / portrait-only app).
+        if matches!(primary, Some(ScreenOrientation::PortraitUpsideDown))
+            || (primary.is_none() && matches!(fallback, Some(ScreenOrientation::PortraitUpsideDown)))
+        {
+            return Ok(ScreenOrientation::PortraitUpsideDown);
+        }
+        Ok(ScreenOrientation::Portrait)
+    }
+}
+
+struct MediaAuthGate {
+    client: DisplayServiceClient<Box<dyn ReadWrite>>,
+    audio_drain: JoinHandle<()>,
+    video_drain: JoinHandle<()>,
 }
 
 struct Session {
@@ -289,11 +382,15 @@ struct Session {
     orientation: Option<OrientationServiceClient<Box<dyn ReadWrite>>>,
     screen_pixels: Option<(u32, u32)>,
     screen_orientation: Option<ScreenOrientation>,
+    active_touch: Option<(u16, u16)>,
+    active_multitouch: Option<Vec<TouchscreenContact>>,
+    active_button: Option<(u64, u64)>,
     input_started: bool,
+    initial_ppid: libc::pid_t,
 }
 
 impl Session {
-    async fn connect(udid: &str) -> Result<Self, HelperError> {
+    async fn connect(udid: &str, initial_ppid: libc::pid_t) -> Result<Self, HelperError> {
         let provider = resolve_usb_provider(udid).await?;
         let proxy = tokio::time::timeout(CONNECT_TIMEOUT, CoreDeviceProxy::connect(&*provider))
             .await
@@ -327,7 +424,11 @@ impl Session {
             orientation: None,
             screen_pixels: None,
             screen_orientation: None,
+            active_touch: None,
+            active_multitouch: None,
+            active_button: None,
             input_started: false,
+            initial_ppid,
         })
     }
 
@@ -336,6 +437,39 @@ impl Session {
             HelperError::uncertain(message)
         } else {
             HelperError::refused(message)
+        }
+    }
+
+    fn parent_alive(&self) -> bool {
+        let now = unsafe { libc::getppid() };
+        now == self.initial_ppid && now != 1
+    }
+
+    fn check_alive(&self, cancel: &tokio::sync::watch::Receiver<bool>) -> Result<(), HelperError> {
+        if *cancel.borrow() || !self.parent_alive() {
+            return Err(self.err("cancelled before completion"));
+        }
+        Ok(())
+    }
+
+    async fn sleep_checked(&self, duration: Duration, cancel: &tokio::sync::watch::Receiver<bool>) -> Result<(), HelperError> {
+        let deadline = tokio::time::Instant::now() + duration;
+        let mut cancel = cancel.clone();
+        loop {
+            if *cancel.borrow() || !self.parent_alive() {
+                return Err(self.err("cancelled before completion"));
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(());
+            }
+            let slice = (deadline - now).min(Duration::from_millis(PARENT_POLL_MS));
+            tokio::select! {
+                _ = tokio::time::sleep(slice) => {}
+                _ = cancel.changed() => {
+                    return Err(self.err("cancelled before completion"));
+                }
+            }
         }
     }
 
@@ -384,9 +518,13 @@ impl Session {
             .await
             .map_err(|_| self.err("timed out connecting to devicecontrol"))?
             .map_err(|e| self.err(format!("devicecontrol connect failed: {e}")))?;
-        let mut xpc = RemoteXpcClient::new(Box::new(stream) as Box<dyn ReadWrite>)
-            .await
-            .map_err(|e| self.err(format!("devicecontrol XPC init failed: {e}")))?;
+        let mut xpc = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            RemoteXpcClient::new(Box::new(stream) as Box<dyn ReadWrite>),
+        )
+        .await
+        .map_err(|_| self.err("timed out initializing devicecontrol XPC"))?
+        .map_err(|e| self.err(format!("devicecontrol XPC init failed: {e}")))?;
         tokio::time::timeout(CONNECT_TIMEOUT, xpc.do_handshake())
             .await
             .map_err(|_| self.err("timed out during devicecontrol handshake"))?
@@ -403,8 +541,9 @@ impl Session {
         );
         msg.insert("messageType".into(), XPCObject::String("OrientationRequest".into()));
         msg.insert("payload".into(), XPCObject::Dictionary(payload));
-        xpc.send_object(msg, true)
+        tokio::time::timeout(STEP_TIMEOUT, xpc.send_object(msg, true))
             .await
+            .map_err(|_| self.err("timed out sending orientation query"))?
             .map_err(|e| self.err(format!("orientation query send failed: {e}")))?;
         let res = tokio::time::timeout(STEP_TIMEOUT, xpc.recv())
             .await
@@ -416,44 +555,58 @@ impl Session {
         let orientation = dict
             .get("currentDeviceOrientation")
             .and_then(|v| v.as_string())
-            .unwrap_or("unknown")
+            .ok_or_else(|| self.err("orientation response missing currentDeviceOrientation"))?
             .to_string();
         let non_flat = dict
             .get("currentDeviceNonFlatOrientation")
             .and_then(|v| v.as_string())
-            .unwrap_or("unknown")
+            .ok_or_else(|| self.err("orientation response missing currentDeviceNonFlatOrientation"))?
             .to_string();
         let locked = dict
             .get("currentDeviceOrientationLocked")
             .and_then(|v| v.as_boolean())
             .unwrap_or(false);
-        let effective = ScreenOrientation::from_wire(&orientation)
-            .or_else(|| ScreenOrientation::from_wire(&non_flat))
-            .unwrap_or(ScreenOrientation::Portrait);
-        self.screen_orientation = Some(effective);
         Ok(OrientationInfo {
             orientation,
             non_flat,
-            effective,
             locked,
         })
     }
 
-    async fn ensure_orientation_mode(&mut self) -> Result<ScreenOrientation, HelperError> {
+    async fn ensure_orientation_mode(
+        &mut self,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<ScreenOrientation, HelperError> {
+        // When a previous input step already ran in a batch, an app transition may
+        // have rotated the screen without an explicit `rotate` or `screenshot` step.
+        if self.input_started {
+            self.screen_orientation = None;
+        }
         if let Some(o) = self.screen_orientation {
             return Ok(o);
         }
-        match self.query_orientation_info().await {
-            Ok(info) => Ok(info.effective),
-            Err(_) => {
-                // Fall back to Portrait if devicecontrol doesn't expose orientation.
-                self.screen_orientation = Some(ScreenOrientation::Portrait);
-                Ok(ScreenOrientation::Portrait)
+        self.check_alive(cancel)?;
+        let info = self.query_orientation_info().await?;
+        self.check_alive(cancel)?;
+        // If cached screen dimensions disagree with the fresh orientation's axis
+        // after an earlier input step, refresh dimensions from a fresh screenshot.
+        if self.input_started {
+            if let Some((cw, ch)) = self.screen_pixels {
+                if info.resolve_for_screen(cw, ch).is_err() {
+                    self.screen_pixels = None;
+                }
             }
         }
+        let (w, h) = self.ensure_screen_pixels().await?;
+        self.check_alive(cancel)?;
+        let effective = info
+            .resolve_for_screen(w, h)
+            .map_err(|m| self.err(m))?;
+        self.screen_orientation = Some(effective);
+        Ok(effective)
     }
 
-    async fn ensure_media_gate(&mut self) -> Result<(), HelperError> {
+    async fn ensure_media_gate(&mut self, cancel: &tokio::sync::watch::Receiver<bool>) -> Result<(), HelperError> {
         if self.media_gate.is_some() {
             return Ok(());
         }
@@ -479,8 +632,19 @@ impl Session {
             .bind_udp(0)
             .await
             .map_err(|e| self.err(format!("bind_udp(video) failed: {e}")))?;
+        let audio_port = audio_udp.local_port();
+        let video_port = video_udp.local_port();
         let receiver_ip = self.adapter.host_ip().to_string();
         let sender_ip = self.adapter.peer_ip().to_string();
+
+        // Drain incoming RTP datagrams continuously so jktcp's unbounded channels
+        // never buffer full screen video in memory during long batches.
+        let audio_drain = tokio::spawn(async move {
+            while audio_udp.recv().await.is_ok() {}
+        });
+        let video_drain = tokio::spawn(async move {
+            while video_udp.recv().await.is_ok() {}
+        });
 
         let call_info = CallInfoBlob {
             call_id: 0,
@@ -498,17 +662,22 @@ impl Session {
             .map_err(|e| self.err(format!("audio offer build failed: {e}")))?;
         let audio_params = build_start_audio_parameters(
             &receiver_ip,
-            audio_udp.local_port(),
+            audio_port,
             &sender_ip,
             50000,
             audio_offer,
             CLIENT_SUPPORTED_FEATURES,
             session_id,
         );
-        tokio::time::timeout(CONNECT_TIMEOUT, client.start_media_stream(audio_params))
+        if let Err(err) = tokio::time::timeout(CONNECT_TIMEOUT, client.start_media_stream(audio_params))
             .await
-            .map_err(|_| self.err("timed out starting displayservice audio stream"))?
-            .map_err(|e| self.err(format!("audio startMediaStream failed: {e}")))?;
+            .map_err(|_| self.err("timed out starting displayservice audio stream"))
+            .and_then(|res| res.map_err(|e| self.err(format!("audio startMediaStream failed: {e}"))))
+        {
+            audio_drain.abort();
+            video_drain.abort();
+            return Err(err);
+        }
 
         let video_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
         let our_ssrc = (uuid::Uuid::new_v4().as_u128() as u32).max(1);
@@ -516,7 +685,7 @@ impl Session {
             .map_err(|e| self.err(format!("video offer build failed: {e}")))?;
         let video_params = build_start_video_parameters(
             &receiver_ip,
-            video_udp.local_port(),
+            video_port,
             &sender_ip,
             50001,
             video_offer,
@@ -531,21 +700,24 @@ impl Session {
                 res.map_err(|e| self.err(format!("video startMediaStream failed: {e}")))
             })
         {
-            let _ = client.stop_media_stream().await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), client.stop_media_stream()).await;
+            audio_drain.abort();
+            video_drain.abort();
             return Err(err);
         }
 
         self.media_gate = Some(MediaAuthGate {
             client,
-            _audio_udp: audio_udp,
-            _video_udp: video_udp,
+            audio_drain,
+            video_drain,
         });
-        tokio::time::sleep(Duration::from_millis(HID_AUTH_SETTLE_MS)).await;
+        self.sleep_checked(Duration::from_millis(HID_AUTH_SETTLE_MS), cancel)
+            .await?;
         Ok(())
     }
 
-    async fn ensure_universal_hid(&mut self) -> Result<(), HelperError> {
-        self.ensure_media_gate().await?;
+    async fn ensure_universal_hid(&mut self, cancel: &tokio::sync::watch::Receiver<bool>) -> Result<(), HelperError> {
+        self.ensure_media_gate(cancel).await?;
         if self.universal_hid.is_none() {
             let client = tokio::time::timeout(
                 CONNECT_TIMEOUT,
@@ -559,23 +731,23 @@ impl Session {
         Ok(())
     }
 
-    async fn ensure_main_keyboard(&mut self) -> Result<(), HelperError> {
-        self.ensure_universal_hid().await?;
+    async fn ensure_main_keyboard(&mut self, cancel: &tokio::sync::watch::Receiver<bool>) -> Result<(), HelperError> {
+        self.ensure_universal_hid(cancel).await?;
         if self.main_keyboard.is_none() {
             let hid = self.universal_hid.as_mut().unwrap();
             let kb = tokio::time::timeout(CONNECT_TIMEOUT, hid.create_main_keyboard())
                 .await
                 .map_err(|_| self.err("timed out creating virtual mainKeyboard"))?
                 .map_err(|e| self.err(format!("failed to create virtual mainKeyboard: {e}")))?;
-            // Give backboardd a brief moment to attach the new virtual keyboard.
-            tokio::time::sleep(Duration::from_millis(120)).await;
             self.main_keyboard = Some(kb);
+            // Give backboardd a brief moment to attach the new virtual keyboard.
+            self.sleep_checked(Duration::from_millis(120), cancel).await?;
         }
         Ok(())
     }
 
-    async fn ensure_indigo(&mut self) -> Result<(), HelperError> {
-        self.ensure_media_gate().await?;
+    async fn ensure_indigo(&mut self, cancel: &tokio::sync::watch::Receiver<bool>) -> Result<(), HelperError> {
+        self.ensure_media_gate(cancel).await?;
         if self.indigo_hid.is_none() {
             let client = tokio::time::timeout(
                 CONNECT_TIMEOUT,
@@ -608,6 +780,7 @@ impl Session {
         x: f64,
         y: f64,
         space: CoordSpace,
+        cancel: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<(u16, u16), HelperError> {
         match space {
             CoordSpace::Raw => {
@@ -624,7 +797,7 @@ impl Session {
                         "normalized coordinates ({x}, {y}) must be between 0.0 and 1.0"
                     )));
                 }
-                let orient = self.ensure_orientation_mode().await?;
+                let orient = self.ensure_orientation_mode(cancel).await?;
                 let (nx, ny) = orient.displayed_to_native(x, y);
                 Ok((
                     (nx * 65535.0).clamp(0.0, 65535.0).round() as u16,
@@ -632,6 +805,7 @@ impl Session {
                 ))
             }
             CoordSpace::Pixels => {
+                let orient = self.ensure_orientation_mode(cancel).await?;
                 let (w, h) = self.ensure_screen_pixels().await?;
                 let wf = f64::from(w);
                 let hf = f64::from(h);
@@ -642,7 +816,6 @@ impl Session {
                 }
                 let dx = x / wf;
                 let dy = y / hf;
-                let orient = self.ensure_orientation_mode().await?;
                 let (nx, ny) = orient.displayed_to_native(dx, dy);
                 Ok((
                     (nx * 65535.0).clamp(0.0, 65535.0).round() as u16,
@@ -652,17 +825,35 @@ impl Session {
         }
     }
 
-    async fn run_step(&mut self, step: &Step) -> Result<Value, HelperError> {
+    async fn run_step(
+        &mut self,
+        step: &Step,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Value, HelperError> {
+        if *cancel.borrow() || !self.parent_alive() {
+            return Err(self.err("cancelled before step"));
+        }
         match step {
             Step::Info => {
+                // Always read fresh dimensions and orientation for `info`.
+                self.screen_pixels = None;
+                self.screen_orientation = None;
                 let (w, h) = self.ensure_screen_pixels().await?;
                 let orient_info = self.query_orientation_info().await.ok();
+                let resolved_orient = orient_info
+                    .as_ref()
+                    .and_then(|i| i.resolve_for_screen(w, h).ok());
+                self.screen_orientation = resolved_orient;
                 let mut surfaces_json = Vec::new();
-                if let Ok(mut hid) =
-                    UniversalHidServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake)
-                        .await
+                if let Ok(Ok(mut hid)) = tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    UniversalHidServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake),
+                )
+                .await
                 {
-                    if let Ok(surfaces) = hid.list_connected_services().await {
+                    if let Ok(Ok(surfaces)) =
+                        tokio::time::timeout(STEP_TIMEOUT, hid.list_connected_services()).await
+                    {
                         for s in surfaces {
                             surfaces_json.push(json!({
                                 "serviceId": s.service_id,
@@ -676,9 +867,8 @@ impl Session {
                 let mut out = json!({
                     "pixelWidth": w,
                     "pixelHeight": h,
-                    "orientation": orient_info
-                        .as_ref()
-                        .map(|i| i.effective.as_str())
+                    "orientation": resolved_orient
+                        .map(|o| o.as_str())
                         .unwrap_or(if w > h { "landscape" } else { "portrait" }),
                     "hidSurfaces": surfaces_json,
                 });
@@ -725,6 +915,9 @@ impl Session {
                 if let Some(d) = dims {
                     self.screen_pixels = Some(d);
                 }
+                // Always refresh orientation after a screenshot so an app rotation
+                // mid-batch cannot leave a stale orientation cached.
+                self.screen_orientation = None;
                 let (w, h) = dims.unwrap_or((0, 0));
                 Ok(json!({
                     "path": output,
@@ -742,23 +935,31 @@ impl Session {
                 count,
                 touches,
             } => {
-                let (hx, hy) = self.to_hid_point(*x, *y, *space).await?;
+                let (hx, hy) = self.to_hid_point(*x, *y, *space, cancel).await?;
                 let hold = hold_ms.unwrap_or(60);
                 let repeat = count.unwrap_or(1);
                 let fingers = touches.unwrap_or(1);
-                self.ensure_universal_hid().await?;
+                self.ensure_universal_hid(cancel).await?;
+                self.check_alive(cancel)?;
                 self.input_started = true;
-                let hid = self.universal_hid.as_mut().unwrap();
 
                 for i in 0..repeat {
                     if fingers == 1 {
-                        hid.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, hx, hy, None)
+                        self.active_touch = Some((hx, hy));
+                        self.universal_hid
+                            .as_mut()
+                            .unwrap()
+                            .send_touchscreen(TOUCHSCREEN_STATE_CONTACT, hx, hy, None)
                             .await
                             .map_err(|e| HelperError::uncertain(format!("tap down failed: {e}")))?;
-                        tokio::time::sleep(Duration::from_millis(hold)).await;
-                        hid.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, hx, hy, None)
+                        self.sleep_checked(Duration::from_millis(hold), cancel).await?;
+                        self.universal_hid
+                            .as_mut()
+                            .unwrap()
+                            .send_touchscreen(TOUCHSCREEN_STATE_RELEASE, hx, hy, None)
                             .await
                             .map_err(|e| HelperError::uncertain(format!("tap up failed: {e}")))?;
+                        self.active_touch = None;
                     } else {
                         let offset: u16 = 1200;
                         let left_x = hx.saturating_sub(offset);
@@ -777,21 +978,31 @@ impl Session {
                                 y: hy,
                             },
                         ];
-                        hid.send_multitouch(&contacts, None)
+                        self.active_multitouch = Some(contacts.clone());
+                        self.universal_hid
+                            .as_mut()
+                            .unwrap()
+                            .send_multitouch(&contacts, None)
                             .await
                             .map_err(|e| {
                                 HelperError::uncertain(format!("multi-tap down failed: {e}"))
                             })?;
-                        tokio::time::sleep(Duration::from_millis(hold)).await;
+                        self.sleep_checked(Duration::from_millis(hold), cancel).await?;
                         for c in &mut contacts {
                             c.touching = false;
                         }
-                        hid.send_multitouch(&contacts, None).await.map_err(|e| {
-                            HelperError::uncertain(format!("multi-tap up failed: {e}"))
-                        })?;
+                        self.universal_hid
+                            .as_mut()
+                            .unwrap()
+                            .send_multitouch(&contacts, None)
+                            .await
+                            .map_err(|e| {
+                                HelperError::uncertain(format!("multi-tap up failed: {e}"))
+                            })?;
+                        self.active_multitouch = None;
                     }
                     if i + 1 < repeat {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        self.sleep_checked(Duration::from_millis(100), cancel).await?;
                     }
                 }
                 Ok(json!({
@@ -808,17 +1019,25 @@ impl Session {
                 space,
                 delay_ms,
             } => {
-                let (hx, hy) = self.to_hid_point(*x, *y, *space).await?;
-                self.ensure_universal_hid().await?;
+                let (hx, hy) = self.to_hid_point(*x, *y, *space, cancel).await?;
+                self.ensure_universal_hid(cancel).await?;
+                self.check_alive(cancel)?;
                 self.input_started = true;
-                let hid = self.universal_hid.as_mut().unwrap();
-                hid.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, hx, hy, None)
+                self.active_touch = Some((hx, hy));
+                self.universal_hid
+                    .as_mut()
+                    .unwrap()
+                    .send_touchscreen(TOUCHSCREEN_STATE_CONTACT, hx, hy, None)
                     .await
                     .map_err(|e| HelperError::uncertain(format!("touch down failed: {e}")))?;
-                tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
-                hid.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, hx, hy, None)
+                self.sleep_checked(Duration::from_millis(*delay_ms), cancel).await?;
+                self.universal_hid
+                    .as_mut()
+                    .unwrap()
+                    .send_touchscreen(TOUCHSCREEN_STATE_RELEASE, hx, hy, None)
                     .await
                     .map_err(|e| HelperError::uncertain(format!("touch up failed: {e}")))?;
+                self.active_touch = None;
                 Ok(json!({
                     "outcome": "completed",
                     "x": x,
@@ -837,17 +1056,41 @@ impl Session {
                 duration_ms,
                 steps,
             } => {
-                let (x1, y1) = self.to_hid_point(*start_x, *start_y, *space).await?;
-                let (x2, y2) = self.to_hid_point(*end_x, *end_y, *space).await?;
+                let (x1, y1) = self.to_hid_point(*start_x, *start_y, *space, cancel).await?;
+                let (x2, y2) = self.to_hid_point(*end_x, *end_y, *space, cancel).await?;
                 let duration = duration_ms.unwrap_or(350);
-                let count = steps.unwrap_or_else(|| (duration / 16).clamp(8, 120) as u32);
-                let step_delay = (duration / u64::from(count.max(1))).max(4);
-                self.ensure_universal_hid().await?;
+                let count = steps.unwrap_or_else(|| (duration / 16).clamp(8, 120) as u32).max(1);
+                let step_delay = (duration / u64::from(count)).max(4);
+                self.ensure_universal_hid(cancel).await?;
+                self.check_alive(cancel)?;
                 self.input_started = true;
-                let hid = self.universal_hid.as_mut().unwrap();
-                hid.drag(x1, y1, x2, y2, count, step_delay)
+                for i in 0..=count {
+                    let t = f64::from(i) / f64::from(count);
+                    let x = (f64::from(x1) + (f64::from(x2) - f64::from(x1)) * t)
+                        .clamp(0.0, 65535.0)
+                        .round() as u16;
+                    let y = (f64::from(y1) + (f64::from(y2) - f64::from(y1)) * t)
+                        .clamp(0.0, 65535.0)
+                        .round() as u16;
+                    self.active_touch = Some((x, y));
+                    self.universal_hid
+                        .as_mut()
+                        .unwrap()
+                        .send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, None)
+                        .await
+                        .map_err(|e| HelperError::uncertain(format!("swipe step failed: {e}")))?;
+                    if i < count {
+                        self.sleep_checked(Duration::from_millis(step_delay), cancel)
+                            .await?;
+                    }
+                }
+                self.universal_hid
+                    .as_mut()
+                    .unwrap()
+                    .send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x2, y2, None)
                     .await
-                    .map_err(|e| HelperError::uncertain(format!("swipe failed: {e}")))?;
+                    .map_err(|e| HelperError::uncertain(format!("swipe release failed: {e}")))?;
+                self.active_touch = None;
                 Ok(json!({
                     "outcome": "completed",
                     "hidStart": [x1, y1],
@@ -864,20 +1107,24 @@ impl Session {
                 steps,
                 hold_ms,
             } => {
-                let (x1, y1) = self.to_hid_point(*start_x, *start_y, *space).await?;
-                let (x2, y2) = self.to_hid_point(*end_x, *end_y, *space).await?;
+                let (x1, y1) = self.to_hid_point(*start_x, *start_y, *space, cancel).await?;
+                let (x2, y2) = self.to_hid_point(*end_x, *end_y, *space, cancel).await?;
                 let duration = duration_ms.unwrap_or(600);
                 let hold = hold_ms.unwrap_or(80);
                 let count = steps.unwrap_or(30).max(1);
                 let step_delay = (duration / u64::from(count)).max(4);
-                self.ensure_universal_hid().await?;
+                self.ensure_universal_hid(cancel).await?;
+                self.check_alive(cancel)?;
                 self.input_started = true;
-                let hid = self.universal_hid.as_mut().unwrap();
-                hid.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x1, y1, None)
+                self.active_touch = Some((x1, y1));
+                self.universal_hid
+                    .as_mut()
+                    .unwrap()
+                    .send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x1, y1, None)
                     .await
                     .map_err(|e| HelperError::uncertain(format!("drag start failed: {e}")))?;
                 if hold > 0 {
-                    tokio::time::sleep(Duration::from_millis(hold)).await;
+                    self.sleep_checked(Duration::from_millis(hold), cancel).await?;
                 }
                 for i in 1..=count {
                     let t = f64::from(i) / f64::from(count);
@@ -887,15 +1134,24 @@ impl Session {
                     let y = (f64::from(y1) + (f64::from(y2) - f64::from(y1)) * t)
                         .clamp(0.0, 65535.0)
                         .round() as u16;
-                    hid.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, None)
+                    self.active_touch = Some((x, y));
+                    self.universal_hid
+                        .as_mut()
+                        .unwrap()
+                        .send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, None)
                         .await
                         .map_err(|e| HelperError::uncertain(format!("drag move failed: {e}")))?;
-                    tokio::time::sleep(Duration::from_millis(step_delay)).await;
+                    self.sleep_checked(Duration::from_millis(step_delay), cancel)
+                        .await?;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                hid.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x2, y2, None)
+                self.sleep_checked(Duration::from_millis(50), cancel).await?;
+                self.universal_hid
+                    .as_mut()
+                    .unwrap()
+                    .send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x2, y2, None)
                     .await
                     .map_err(|e| HelperError::uncertain(format!("drag release failed: {e}")))?;
+                self.active_touch = None;
                 Ok(json!({
                     "outcome": "completed",
                     "hidStart": [x1, y1],
@@ -904,10 +1160,9 @@ impl Session {
             }
             Step::Type { text } => {
                 let sequence = encode_us_text(text).map_err(|m| self.err(m))?;
-                self.ensure_main_keyboard().await?;
+                self.ensure_main_keyboard(cancel).await?;
+                self.check_alive(cancel)?;
                 self.input_started = true;
-                let hid = self.universal_hid.as_mut().unwrap();
-                let kb = self.main_keyboard.as_mut().unwrap();
                 let shift = KeyboardUsage::new(0xE1).unwrap();
                 for (usage, need_shift) in &sequence {
                     let keys: Vec<KeyboardUsage> = if *need_shift {
@@ -916,21 +1171,31 @@ impl Session {
                         vec![*usage]
                     };
                     if *need_shift {
+                        let hid = self.universal_hid.as_mut().unwrap();
+                        let kb = self.main_keyboard.as_mut().unwrap();
                         hid.set_main_keyboard_usages(kb, [shift])
                             .await
                             .map_err(|e| {
                                 HelperError::uncertain(format!("keyboard shift down failed: {e}"))
                             })?;
-                        tokio::time::sleep(Duration::from_millis(12)).await;
+                        self.sleep_checked(Duration::from_millis(12), cancel).await?;
                     }
-                    hid.set_main_keyboard_usages(kb, keys)
-                        .await
-                        .map_err(|e| HelperError::uncertain(format!("keyboard key down failed: {e}")))?;
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    hid.set_main_keyboard_usages(kb, std::iter::empty())
-                        .await
-                        .map_err(|e| HelperError::uncertain(format!("keyboard key up failed: {e}")))?;
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    {
+                        let hid = self.universal_hid.as_mut().unwrap();
+                        let kb = self.main_keyboard.as_mut().unwrap();
+                        hid.set_main_keyboard_usages(kb, keys)
+                            .await
+                            .map_err(|e| HelperError::uncertain(format!("keyboard key down failed: {e}")))?;
+                    }
+                    self.sleep_checked(Duration::from_millis(20), cancel).await?;
+                    {
+                        let hid = self.universal_hid.as_mut().unwrap();
+                        let kb = self.main_keyboard.as_mut().unwrap();
+                        hid.set_main_keyboard_usages(kb, std::iter::empty())
+                            .await
+                            .map_err(|e| HelperError::uncertain(format!("keyboard key up failed: {e}")))?;
+                    }
+                    self.sleep_checked(Duration::from_millis(20), cancel).await?;
                 }
                 Ok(json!({
                     "outcome": "completed",
@@ -946,30 +1211,45 @@ impl Session {
                     .map_err(|_| self.err(format!("invalid HID keyboard usage {usage}")))?;
                 let mut mods = Vec::with_capacity(modifiers.len());
                 for m in modifiers {
+                    if !(HID_MODIFIER_MIN..=HID_MODIFIER_MAX).contains(m) {
+                        return Err(self.err(format!(
+                            "invalid HID modifier usage {m}; modifiers must be in 0xE0..=0xE7"
+                        )));
+                    }
                     mods.push(
                         KeyboardUsage::new(*m)
                             .map_err(|_| self.err(format!("invalid HID modifier usage {m}")))?,
                     );
                 }
-                self.ensure_main_keyboard().await?;
+                self.ensure_main_keyboard(cancel).await?;
+                self.check_alive(cancel)?;
                 self.input_started = true;
-                let hid = self.universal_hid.as_mut().unwrap();
-                let kb = self.main_keyboard.as_mut().unwrap();
                 if !mods.is_empty() {
+                    let hid = self.universal_hid.as_mut().unwrap();
+                    let kb = self.main_keyboard.as_mut().unwrap();
                     hid.set_main_keyboard_usages(kb, mods.iter().copied())
                         .await
                         .map_err(|e| HelperError::uncertain(format!("modifier down failed: {e}")))?;
-                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    self.sleep_checked(Duration::from_millis(15), cancel).await?;
                 }
                 let mut combined = mods;
                 combined.push(key);
-                hid.set_main_keyboard_usages(kb, combined)
-                    .await
-                    .map_err(|e| HelperError::uncertain(format!("key down failed: {e}")))?;
-                tokio::time::sleep(Duration::from_millis(hold_ms.unwrap_or(35))).await;
-                hid.set_main_keyboard_usages(kb, std::iter::empty())
-                    .await
-                    .map_err(|e| HelperError::uncertain(format!("key up failed: {e}")))?;
+                {
+                    let hid = self.universal_hid.as_mut().unwrap();
+                    let kb = self.main_keyboard.as_mut().unwrap();
+                    hid.set_main_keyboard_usages(kb, combined)
+                        .await
+                        .map_err(|e| HelperError::uncertain(format!("key down failed: {e}")))?;
+                }
+                self.sleep_checked(Duration::from_millis(hold_ms.unwrap_or(35)), cancel)
+                    .await?;
+                {
+                    let hid = self.universal_hid.as_mut().unwrap();
+                    let kb = self.main_keyboard.as_mut().unwrap();
+                    hid.set_main_keyboard_usages(kb, std::iter::empty())
+                        .await
+                        .map_err(|e| HelperError::uncertain(format!("key up failed: {e}")))?;
+                }
                 Ok(json!({ "outcome": "completed", "usage": usage }))
             }
             Step::Button { name, duration_ms } => {
@@ -983,18 +1263,24 @@ impl Session {
                     )));
                 };
                 let hold = duration_ms.unwrap_or(default_hold);
-                self.ensure_indigo().await?;
+                self.ensure_indigo(cancel).await?;
+                self.check_alive(cancel)?;
                 self.input_started = true;
-                let indigo = self.indigo_hid.as_mut().unwrap();
-                indigo
+                self.active_button = Some((usage_page, usage_code));
+                self.indigo_hid
+                    .as_mut()
+                    .unwrap()
                     .send_button(usage_page, usage_code, ButtonState::Down)
                     .await
                     .map_err(|e| HelperError::uncertain(format!("button down failed: {e}")))?;
-                tokio::time::sleep(Duration::from_millis(hold)).await;
-                indigo
+                self.sleep_checked(Duration::from_millis(hold), cancel).await?;
+                self.indigo_hid
+                    .as_mut()
+                    .unwrap()
                     .send_button(usage_page, usage_code, ButtonState::Up)
                     .await
                     .map_err(|e| HelperError::uncertain(format!("button up failed: {e}")))?;
+                self.active_button = None;
                 Ok(json!({ "outcome": "completed", "button": name }))
             }
             Step::Rotate { direction } => {
@@ -1008,13 +1294,13 @@ impl Session {
                     }
                 };
                 self.ensure_orientation().await?;
+                self.check_alive(cancel)?;
                 self.input_started = true;
                 let client = self.orientation.as_mut().unwrap();
                 let state = tokio::time::timeout(STEP_TIMEOUT, client.rotate(dir))
                     .await
                     .map_err(|_| HelperError::uncertain("timed out rotating device"))?
                     .map_err(|e| HelperError::uncertain(format!("rotate failed: {e}")))?;
-                // Orientation changed: clear cached screenshot dimensions and orientation.
                 self.screen_pixels = None;
                 self.screen_orientation = None;
                 Ok(json!({
@@ -1026,13 +1312,40 @@ impl Session {
                 }))
             }
             Step::Sleep { duration_ms } => {
-                tokio::time::sleep(Duration::from_millis(*duration_ms)).await;
+                self.sleep_checked(Duration::from_millis(*duration_ms), cancel)
+                    .await?;
                 Ok(json!({ "outcome": "completed", "durationMs": duration_ms }))
             }
         }
     }
 
     async fn teardown(mut self) {
+        if let (Some(hid), Some((x, y))) = (self.universal_hid.as_mut(), self.active_touch.take()) {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                hid.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, None),
+            )
+            .await;
+        }
+        if let (Some(hid), Some(mut contacts)) =
+            (self.universal_hid.as_mut(), self.active_multitouch.take())
+        {
+            for c in &mut contacts {
+                c.touching = false;
+            }
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), hid.send_multitouch(&contacts, None))
+                    .await;
+        }
+        if let (Some(indigo), Some((page, code))) =
+            (self.indigo_hid.as_mut(), self.active_button.take())
+        {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                indigo.send_button(page, code, ButtonState::Up),
+            )
+            .await;
+        }
         if let (Some(hid), Some(mut kb)) = (self.universal_hid.as_mut(), self.main_keyboard.take())
         {
             let _ = tokio::time::timeout(Duration::from_secs(3), hid.remove_main_keyboard(&mut kb))
@@ -1041,6 +1354,8 @@ impl Session {
         if let Some(mut gate) = self.media_gate.take() {
             let _ = tokio::time::timeout(Duration::from_secs(3), gate.client.stop_media_stream())
                 .await;
+            gate.audio_drain.abort();
+            gate.video_drain.abort();
         }
     }
 }
@@ -1052,6 +1367,9 @@ fn validate_steps(steps: &[Step]) -> Result<(), HelperError> {
     for step in steps {
         match step {
             Step::Type { text } => {
+                if text.is_empty() {
+                    return Err(HelperError::refused("type text cannot be empty"));
+                }
                 encode_us_text(text).map_err(HelperError::refused)?;
             }
             Step::Key {
@@ -1060,6 +1378,11 @@ fn validate_steps(steps: &[Step]) -> Result<(), HelperError> {
                 KeyboardUsage::new(*usage)
                     .map_err(|_| HelperError::refused(format!("invalid HID key usage {usage}")))?;
                 for m in modifiers {
+                    if !(HID_MODIFIER_MIN..=HID_MODIFIER_MAX).contains(m) {
+                        return Err(HelperError::refused(format!(
+                            "invalid HID modifier usage {m}; modifiers must be in 0xE0..=0xE7"
+                        )));
+                    }
                     KeyboardUsage::new(*m).map_err(|_| {
                         HelperError::refused(format!("invalid HID modifier usage {m}"))
                     })?;
@@ -1255,40 +1578,41 @@ async fn cmd_list() -> Result<Vec<DeviceEntry>, HelperError> {
         .collect())
 }
 
-async fn cmd_run(req: Request) -> Result<Vec<Value>, HelperError> {
+async fn cmd_run(req: Request, cancel: tokio::sync::watch::Receiver<bool>) -> Result<Vec<Value>, HelperError> {
     validate_steps(&req.steps)?;
-    let mut session = Session::connect(&req.udid).await?;
+    let _device_lock = DeviceLock::acquire(&req.udid)?;
+    let initial_ppid = unsafe { libc::getppid() };
+    let mut session = Session::connect(&req.udid, initial_ppid).await?;
 
-    // If any step needs HID auth and we also have pixel coordinates, read screen
-    // dimensions first while the session is clean.
     let needs_hid = req.steps.iter().any(Step::needs_hid_auth);
     let mut results = Vec::with_capacity(req.steps.len());
     let mut failures = Vec::new();
 
     if needs_hid {
-        if let Err(err) = session.ensure_media_gate().await {
+        if let Err(err) = session.ensure_media_gate(&cancel).await {
             session.teardown().await;
             return Err(err);
         }
     }
 
     for (index, step) in req.steps.iter().enumerate() {
-        match session.run_step(step).await {
+        match session.run_step(step, &cancel).await {
             Ok(value) => results.push(value),
             Err(err) => {
                 failures.push(format!("step {} ({}): {}", index + 1, step.op_name(), err.message));
-                if !req.continue_on_error {
-                    let delivery = if index == 0 {
-                        err.delivery
-                    } else {
-                        "delivery_uncertain"
-                    };
+                let delivery = if session.input_started || err.delivery == "delivery_uncertain" {
+                    "delivery_uncertain"
+                } else {
+                    "not_delivered"
+                };
+                // Never send further inputs after an uncertain delivery, even under --continue-on-error.
+                if !req.continue_on_error || delivery == "delivery_uncertain" {
                     let msg = if req.steps.len() == 1 {
                         err.message
                     } else {
                         format!(
-                            "{}; {} of {} steps ran before it",
-                            failures[0],
+                            "{}; {} of {} steps ran before stopping",
+                            failures.join("; "),
                             index,
                             req.steps.len()
                         )
@@ -1304,9 +1628,17 @@ async fn cmd_run(req: Request) -> Result<Vec<Value>, HelperError> {
         }
     }
 
+    let input_started = session.input_started;
     session.teardown().await;
     if !failures.is_empty() {
-        return Err(HelperError::uncertain(failures.join("; ")));
+        return Err(HelperError {
+            message: failures.join("; "),
+            delivery: if input_started {
+                "delivery_uncertain"
+            } else {
+                "not_delivered"
+            },
+        });
     }
     Ok(results)
 }
@@ -1315,6 +1647,32 @@ async fn cmd_run(req: Request) -> Result<Vec<Value>, HelperError> {
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("");
+
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut sigint =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+        tokio::select! {
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = async {
+                if let Some(ref mut s) = sigint {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+        let _ = cancel_tx.send(true);
+    });
+
     match command {
         "list" => match cmd_list().await {
             Ok(devices) => {
@@ -1341,7 +1699,7 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            match cmd_run(req).await {
+            match cmd_run(req, cancel_rx).await {
                 Ok(results) => {
                     let resp = Response {
                         ok: true,
@@ -1351,15 +1709,14 @@ async fn main() {
                     println!("{}", serde_json::to_string(&resp).unwrap());
                 }
                 Err(err) => {
+                    let code = if err.delivery == "not_delivered" { 1 } else { 2 };
                     emit_error(err);
-                    std::process::exit(1);
+                    std::process::exit(code);
                 }
             }
         }
         _ => {
-            emit_error(HelperError::refused(
-                "usage: ocu-device <list|run>",
-            ));
+            emit_error(HelperError::refused("usage: ocu-device <list|run>"));
             std::process::exit(2);
         }
     }

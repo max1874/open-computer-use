@@ -36,6 +36,7 @@ test('the background bridge cannot reach the visual fallback, simulator or physi
 
 test('the physical device route runs only listed commands and stays off the Mac pointer and focus', async () => {
   const device = await read('Sources/Device/Device.swift');
+  const helper = await read('device-helper/src/main.rs');
   const start = device.indexOf('package let deviceCommands = [');
   const listed = device.slice(start, device.indexOf('package struct PhysicalDevice'));
   assert.ok(start >= 0 && listed.length > 0);
@@ -48,6 +49,12 @@ test('the physical device route runs only listed commands and stays off the Mac 
   for (const forbidden of [/cghidEventTap/, /mouseEventSource/, /\.activate\s*\(/]) {
     assert.doesNotMatch(device, forbidden);
   }
+  for (const forbidden of [/CGEvent/, /cghidEventTap/, /NSWorkspace/, /AppKit/, /CoreGraphics/]) {
+    assert.doesNotMatch(helper, forbidden);
+  }
+  assert.match(helper, /stop_media_stream/);
+  assert.match(helper, /remove_main_keyboard/);
+  assert.match(helper, /libc::flock/);
 });
 
 test('the simulator route runs only listed commands on one resolved simulator', async () => {

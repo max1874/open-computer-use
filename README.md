@@ -168,7 +168,7 @@ $ open-computer-use device "iPad Pro" tap -x 1796 -y 550
 $ open-computer-use device "iPad Pro" batch --step "tap -x 1000 -y 1130" --step "sleep 0.5" --step "type 'hello'" --step "screenshot -o after.png"
 ```
 
-`<device>` is a connected device's unique name or UDID; an ambiguous name is refused. Only one command runs against a given physical device at a time; a second is refused immediately rather than queued. Coordinates default to pixels of the current oriented screenshot (`--space pixels`); the helper queries `com.apple.coredevice.devicecontrol` orientation and maps display pixels into the touchscreen's native portrait digitizer space (`0..65535`). Pass `--space normalized` (`0.0..1.0`) or `--space raw` (`0..65535`) when needed. `batch` runs every step over one `CoreDeviceProxy` and `displayservice` session.
+`<device>` is a connected device's unique name or UDID; an ambiguous name is refused. Only one command runs against a given physical device at a time; a second is refused immediately rather than queued. Coordinates default to pixels of the current oriented screenshot (`--space pixels`); the helper queries `com.apple.coredevice.devicecontrol` orientation, checks it against the screenshot aspect ratio, and maps display pixels into the touchscreen's native portrait digitizer space (`0..65535`). Pass `--space normalized` (`0.0..1.0`) or `--space raw` (`0..65535`) when needed. `batch` runs every step over one `CoreDeviceProxy` and `displayservice` session. Exit codes match `act`: `0` completed, `1` refused (`not_delivered`), `2` uncertain delivery (`delivery_uncertain`, read the screen before retrying).
 
 | Command | Takes |
 | --- | --- |
